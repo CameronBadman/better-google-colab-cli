@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from click import unstyle
 from typer.testing import CliRunner
 
 from colab_cli.cli import app
@@ -587,8 +588,9 @@ def test_run_rejects_unknown_accelerator(
     result = runner.invoke(app, ["run", flag, value, str(script_path)])
 
     assert result.exit_code != 0
-    assert f"unsupported value {value!r}" in result.output
-    assert flag in result.output
+    message = unstyle(result.output)
+    assert f"unsupported value {value!r}" in message
+    assert flag in message
     mock_client.assign.assert_not_called()
 
 
