@@ -1,7 +1,7 @@
 ---
 title: Durable compatibility wrappers
 version: 0.1.0
-last_updated: 2026-10-03
+last_updated: 2026-12-15
 ---
 
 # Durable compatibility wrappers
@@ -17,6 +17,22 @@ agent execution contract. The executable selects the implementation boundary:
 | `install` | Durable controller execution | Direct runtime/Contents API |
 | TTY REPL, console, VM auth, Drive | Exclusive compatibility lease where retained | Exclusive compatibility lease |
 | Drive | Not installed or documented | Retained |
+
+## Google Colab CLI compatibility
+
+The upstream baseline is `c8e05b6`. The compatibility command supports
+`--public-api` for session listing. Allocation still uses the assignment
+endpoint. Only CPU, T4 and A100 requests can include `shape=hm`.
+`COLAB_CLI_ASSIGN_RETRIES` defaults to zero. Enabling retries allows a
+lookup with the original notebook ID before retrying a timed-out POST or
+a 502, 503 or 504 response. HTTP 412 stops the attempt.
+
+`BETTER_COLAB_KEYRING=1` selects a separate Better Colab keyring for the
+default OAuth account. Existing files are neither migrated nor deleted.
+Named profiles keep their private files. Update checks require an explicit
+`update` command. Notices require a configured `notices_url`.
+
+## Durable wrappers
 
 `execution start` itself never allocates. Flat `new` is an explicit adapter to
 `session ensure`; source execution requires an existing session. Attached

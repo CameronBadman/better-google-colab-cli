@@ -20,6 +20,10 @@ this module: network access and update output happen only after an explicit
 ``update`` command.
 """
 
+import re
+import logging
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+import sys
 import json
 import platform
 import subprocess
@@ -32,13 +36,27 @@ from packaging.version import InvalidVersion, Version
 import typer
 
 from colab_cli.common import state
-from colab_cli.state import Settings
+from colab_cli.state import Settings, UpdateNotice
 
 # PyPI distribution name (different from the importable package name `colab`).
 PYPI_PACKAGE_NAME = "better-google-colab-cli"
 
 
 # ---------- Version detection -------------------------------------------
+
+
+MAX_NOTICES = 3
+MAX_NOTICE_LENGTH = 500
+_DISABLE_HINT = (
+    '[colab] To silence this check, set "enable_update_check": false in '
+    "~/.config/colab-cli/settings.json"
+)
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+logger = logging.getLogger(__name__)
 
 
 def is_self_install_supported() -> bool:
@@ -66,9 +84,51 @@ def get_app_version() -> str:
 # ---------- Source fetchers ---------------------------------------------
 
 
+def _parse_stable_version(version: object) -> Version | None:
+    """Parse ``version`` as a stable public PEP 440 release, or return None.
+
+    Rejects prereleases (a/b/rc/c/pre/preview), dev releases, local versions,
+    and unparseable strings so callers can never propose or cache them.
+    """
+    if not isinstance(version, str):
+        return None
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return None
+    if parsed.is_prerelease or parsed.is_devrelease or parsed.local is not None:
+        return None
+    return parsed
+
+
+def _is_not_yanked(files: object) -> bool:
+    if not isinstance(files, list) or not files:
+        return False
+    return any(isinstance(f, dict) and not f.get("yanked", False) for f in files)
+
+
 def _parse_version(payload: dict | None) -> str | None:
-    """Returns ``info.version`` from a PyPI-style payload, or None."""
-    return (payload or {}).get("info", {}).get("version")
+    """Return the latest stable, non-yanked PEP 440 version from a PyPI payload."""
+    if not isinstance(payload, dict):
+        return None
+
+    if "releases" in payload and payload["releases"] is not None:
+        releases = payload["releases"]
+        if not isinstance(releases, dict):
+            return None
+        stable = [
+            parsed
+            for version_str, files in releases.items()
+            if (parsed := _parse_stable_version(version_str)) is not None
+            and _is_not_yanked(files)
+        ]
+        return str(max(stable)) if stable else None
+
+    info = payload.get("info")
+    if not isinstance(info, dict) or info.get("yanked", False):
+        return None
+    parsed = _parse_stable_version(info.get("version"))
+    return str(parsed) if parsed is not None else None
 
 
 def _fetch_pypi(url: str, quiet: bool) -> dict | None:
@@ -87,6 +147,57 @@ def _fetch_pypi(url: str, quiet: bool) -> dict | None:
 # ---------- Version comparison ------------------------------------------
 
 
+def _parse_notices(payload: object) -> list[UpdateNotice] | None:
+    """Parse a JSON array (or ``{"notices": [...]}`` object) into valid notices."""
+    if isinstance(payload, dict):
+        raw_items = payload.get("notices")
+    elif isinstance(payload, list):
+        raw_items = payload
+    else:
+        return None
+    if not isinstance(raw_items, list):
+        return None
+
+    notices: list[UpdateNotice] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            notice = UpdateNotice.model_validate(item)
+        except ValueError:
+            logger.debug("Ignoring invalid update notice")
+            continue
+        if notice.affects.strip() and notice.message.strip():
+            notices.append(notice)
+    return notices
+
+
+def _fetch_notices(url: str, quiet: bool) -> list[UpdateNotice] | None:
+    """Fetch remote standalone notices from ``url``.
+
+    HTTP 404 returns ``[]`` without warning so an absent or deleted ``notices``
+    tag cleanly clears stale cached notices; transient errors return ``None``
+    so the caller preserves its cached notices.
+    """
+    if not url:
+        return []
+    try:
+        if urllib.parse.urlparse(url).scheme != "https":
+            raise ValueError("Notices require HTTPS")
+        import requests
+
+        response = requests.get(url, timeout=5, allow_redirects=False)
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
+        payload = response.json()
+        return _parse_notices(payload)
+    except Exception as e:
+        if not quiet:
+            typer.echo(f"[colab] Warning: Failed to fetch update notices: {type(e).__name__}")
+        return None
+
+
 def _is_newer(candidate: str | None, current: str) -> bool:
     """True when ``candidate`` strictly exceeds ``current`` (PEP 440)."""
     if not candidate:
@@ -98,6 +209,38 @@ def _is_newer(candidate: str | None, current: str) -> bool:
 
 
 # ---------- UX ----------------------------------------------------------
+
+
+def _sanitize_notice(text: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned).strip()
+    return cleaned[:MAX_NOTICE_LENGTH]
+
+
+def matching_notices(notices: list[UpdateNotice], current: str) -> list[str]:
+    """Return sanitized messages from ``notices`` whose PEP 440 specifier matches ``current``."""
+    try:
+        current_ver = Version(current)
+    except InvalidVersion:
+        return []
+
+    matched: list[str] = []
+    for notice in notices:
+        spec_text = notice.affects.strip()
+        if not spec_text:
+            continue
+        try:
+            spec = SpecifierSet(spec_text)
+        except InvalidSpecifier:
+            continue
+        if not spec.contains(current_ver, prereleases=True):
+            continue
+        msg = _sanitize_notice(notice.message)
+        if msg and msg not in matched:
+            matched.append(msg)
+        if len(matched) >= MAX_NOTICES:
+            break
+    return matched
 
 
 def announce_upgrade(
@@ -133,11 +276,31 @@ def announce_upgrade(
 # ---------- Orchestration -----------------------------------------------
 
 
+def announce_notices(
+    messages: list[str],
+    *,
+    show_disable_hint: bool = False,
+) -> None:
+    """Print standalone notices matching the installed CLI version."""
+    if not messages:
+        return
+    typer.echo(f"\n[colab] Notice: {messages[0]}")
+    for msg in messages[1:]:
+        typer.echo(f"[colab] Notice: {msg}")
+    if show_disable_hint:
+        typer.echo(_DISABLE_HINT)
+    typer.echo("")
+
+
+def _is_uv_tool_install() -> bool:
+    """Return True if sys.executable is inside a uv tools directory."""
+    return "/uv/tools/" in (sys.executable or "").replace("\\", "/").lower()
+
+
 def _get_install_command() -> str:
     """Return the recommended installation command based on the environment."""
-    import sys
 
-    if is_self_install_supported() and "/uv/tools/" in sys.executable:
+    if is_self_install_supported() and _is_uv_tool_install():
         return f"uv tool install -U {PYPI_PACKAGE_NAME}"
     return f"pip install --upgrade {PYPI_PACKAGE_NAME}"
 
@@ -153,6 +316,13 @@ def check_for_updates(quiet: bool = False) -> None:
     current = get_app_version()
 
     try:
+        if settings.notices_url:
+            notices = _fetch_notices(settings.notices_url, quiet)
+            if notices is not None:
+                settings.update_notices = notices
+            matched = matching_notices(settings.update_notices, current)
+            if matched:
+                announce_notices(matched, show_disable_hint=quiet)
         pypi = _fetch_pypi(settings.update_url, quiet)
         pypi_v = _parse_version(pypi)
 
@@ -230,7 +400,7 @@ def self_install() -> None:
 
     # If the executable path contains "/uv/", we assume it was installed via
     # `uv tool install` and use `uv` to upgrade it.
-    if "/uv/tools/" in sys.executable:
+    if _is_uv_tool_install():
         cmd = ["uv", "tool", "install", "-U", PYPI_PACKAGE_NAME]
     else:
         cmd = [sys.executable, "-m", "pip", "install", "-U", PYPI_PACKAGE_NAME]

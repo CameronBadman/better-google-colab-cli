@@ -97,6 +97,9 @@ def create_app(
                 case_sensitive=False,
             ),
         ] = AuthProvider.OAUTH2,
+        public_api: Annotated[
+            bool | None, typer.Option("--public-api/--no-public-api", envvar="COLAB_CLI_PUBLIC_API", help="Use the public API for session listing.")
+        ] = None,
         account: Annotated[
             str | None,
             typer.Option(
@@ -115,6 +118,7 @@ def create_app(
         state.token_path = None
         state.logtostderr = logtostderr
         state.auth_provider = auth
+        state.use_public_api = public_api
         state.durable_wrappers = durable_wrappers
 
         if account is not None or (

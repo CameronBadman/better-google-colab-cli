@@ -16,6 +16,7 @@ import contextlib
 import getpass
 import logging
 import os
+import queue
 import signal
 import threading
 import time
@@ -59,6 +60,10 @@ def _execution_deadline(timeout: float | None) -> Iterator[None]:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
+
+
+_WAIT_SLICE_SEC = 1.0
+_KERNEL_GONE = frozenset({"dead", "restarting"})
 
 
 class ColabRuntime:
@@ -211,7 +216,7 @@ class ColabRuntime:
             kwargs["stdin_hook"] = self._make_stdin_hook(stdin_hook)
 
         try:
-            with _execution_deadline(timeout):
+            with _execution_deadline(timeout if allow_stdin or output_hook is None else None):
                 outputs, reply_content = self._execute(
                     code, output_hook=output_hook, kwargs=kwargs
                 )
@@ -304,11 +309,56 @@ class ColabRuntime:
                 if index < len(outputs):
                     output_hook(outputs[index])
 
-        reply = self.kernel_client.execute_interactive(
-            code, output_hook=wrapped_output_hook, **kwargs
-        )
+        if kwargs["allow_stdin"]:
+            reply = self.kernel_client.execute_interactive(
+                code, output_hook=wrapped_output_hook, **kwargs
+            )
+        else:
+            reply = self._wait_for_execution(code, wrapped_output_hook, kwargs.get("timeout"))
         reply_content = reply["content"] if reply else {"status": "error"}
         return outputs, reply_content
+
+    def _wait_for_execution(self, code, output_hook, timeout):
+        if timeout is not None and timeout <= 0:
+            timeout = None
+        client = self.kernel_client._manager.client
+        msg_id = client.execute(code, allow_stdin=False)
+
+        def next_message(get_msg, waiting_for):
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+            while True:
+                if not client.connection_ready.is_set():
+                    raise RuntimeError("Connection was lost.")
+                wait = _WAIT_SLICE_SEC
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError(
+                            f"Timeout waiting for {waiting_for}: no message from "
+                            f"the kernel for {timeout:g}s. Use --timeout to allow "
+                            "longer silences."
+                        )
+                    wait = min(wait, left)
+                try:
+                    msg = get_msg(timeout=wait)
+                except queue.Empty:
+                    continue
+                state = msg["content"].get("execution_state")
+                if msg["header"]["msg_type"] == "status" and state in _KERNEL_GONE:
+                    # The kernel announces these to every client, without a
+                    # parent, and our execution can no longer finish.
+                    raise RuntimeError(f"Kernel {state} before the code finished.")
+                if msg["parent_header"].get("msg_id") == msg_id:
+                    return msg
+
+        while True:
+            msg = next_message(client.get_iopub_msg, "output")
+            output_hook(msg)
+            if (
+                msg["header"]["msg_type"] == "status"
+                and msg["content"].get("execution_state") == "idle"
+            ):
+                return next_message(client.get_shell_msg, "reply")
 
     @staticmethod
     def _append_synthetic_error(outputs, reply_content):

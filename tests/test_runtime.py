@@ -111,17 +111,10 @@ def test_colab_runtime_execute_code_with_timeout():
 
 
 def test_colab_runtime_execute_interactive_with_timeout():
-    """timeout must also be plumbed through the execute_interactive branch
-    (used when an output_hook is supplied)."""
-    runtime = ColabRuntime("http://url", "token123")
-    mock_kc = MagicMock()
-    runtime._kernel_client = mock_kc
-
-    mock_kc.execute_interactive.return_value = {"content": {"status": "ok"}}
-    runtime.execute_code("print(1)", output_hook=lambda o: None, timeout=600)
-
-    _, kwargs = mock_kc.execute_interactive.call_args
-    assert kwargs.get("timeout") == 600
+    runtime = ColabRuntime("http://url", "fixture")
+    with patch.object(runtime, "_wait_for_execution", return_value={"content": {"status": "ok"}}) as wait:
+        runtime.execute_code("print(1)", output_hook=lambda out: None, timeout=600)
+    assert wait.call_args.args[2] == 600
 
 
 def test_colab_runtime_stop():

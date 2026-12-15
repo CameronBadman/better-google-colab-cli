@@ -14,6 +14,8 @@
 
 import uuid
 import json
+import requests
+from colab_cli.client import (Accelerator, ColabRequestError, ConnectionInfo, GetAssignmentResponse, Operation, Shape, Status, TooManyAssignmentsError, Variant)
 import pytest
 from unittest.mock import MagicMock
 from colab_cli.client import Client, Prod, PostAssignmentResponse, Assignment
@@ -393,3 +395,342 @@ def test_client_rejects_unsafe_endpoints(client, mock_session, bad_endpoint):
         client.refresh_runtime_proxy_info(bad_endpoint)
 
     mock_session.request.assert_not_called()
+
+
+def test_request_timeout_override_and_explicit_precedence(
+    client, mock_session, monkeypatch
+):
+    monkeypatch.setenv("COLAB_CLI_REQUEST_TIMEOUT", "300")
+    mock_session.request.return_value.text = ""
+    client._issue_request("https://colab.research.google.com/test")
+    assert mock_session.request.call_args.kwargs["timeout"] == 300
+    client._issue_request("https://colab.research.google.com/test", timeout=12)
+    assert mock_session.request.call_args.kwargs["timeout"] == 12
+
+
+def test_request_default_timeout_is_preserved(client, mock_session, monkeypatch):
+    monkeypatch.delenv("COLAB_CLI_REQUEST_TIMEOUT", raising=False)
+    mock_session.request.return_value.text = ""
+    client._issue_request("https://colab.research.google.com/test")
+    assert mock_session.request.call_args.kwargs["timeout"] == (15.0, 60.0)
+
+
+def pending_assignment(token="initial"):
+    return GetAssignmentResponse(acc="NONE", nbh="same", token=token, variant="DEFAULT")
+
+
+def allocated_assignment():
+    return Assignment(
+        endpoint="recovered",
+        runtimeProxyInfo={
+            "token": "proxy",
+            "tokenExpiresInSeconds": 3600,
+            "url": "http://backend",
+        },
+    )
+
+
+@pytest.mark.parametrize("status", [None, 502, 503, 504])
+def test_assign_recovers_before_another_post(client, mocker, monkeypatch, status):
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "3")
+    monkeypatch.setenv("COLAB_CLI_RETRY_BACKOFF", "10")
+    recovered = allocated_assignment()
+    get = mocker.patch.object(
+        client, "_get_assignment", side_effect=[pending_assignment(), recovered]
+    )
+    error = (
+        requests.exceptions.ReadTimeout("allocation pending")
+        if status is None
+        else ColabRequestError(
+            "transient", request=None, response=MagicMock(status_code=status)
+        )
+    )
+    post = mocker.patch.object(client, "_post_assignment", side_effect=error)
+    sleep = mocker.patch("time.sleep")
+    notebook = uuid.uuid4()
+    assert client.assign(notebook) is recovered
+    assert get.call_count == 2
+    assert all(call.args[0] == notebook for call in get.call_args_list)
+    post.assert_called_once()
+    sleep.assert_called_once_with(10)
+
+
+def test_assign_refreshes_token_and_uses_bounded_backoff(client, mocker, monkeypatch):
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "3")
+    monkeypatch.setenv("COLAB_CLI_RETRY_BACKOFF", "10")
+    mocker.patch.object(
+        client,
+        "_get_assignment",
+        side_effect=[pending_assignment(str(i)) for i in range(4)],
+    )
+    post = mocker.patch.object(
+        client,
+        "_post_assignment",
+        side_effect=requests.exceptions.ReadTimeout("pending"),
+    )
+    sleep = mocker.patch("time.sleep")
+    notebook = uuid.uuid4()
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        client.assign(notebook)
+    assert [call.args[:2] for call in post.call_args_list] == [
+        (notebook, str(i)) for i in range(4)
+    ]
+    assert [call.args[0] for call in sleep.call_args_list] == [10, 20, 40]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_assign_does_not_retry_nontransient_errors(client, mocker, status):
+    get = mocker.patch.object(
+        client, "_get_assignment", return_value=pending_assignment()
+    )
+    post = mocker.patch.object(
+        client,
+        "_post_assignment",
+        side_effect=ColabRequestError(
+            "permanent", request=None, response=MagicMock(status_code=status)
+        ),
+    )
+    sleep = mocker.patch("time.sleep")
+    with pytest.raises(ColabRequestError):
+        client.assign(uuid.uuid4())
+    get.assert_called_once()
+    post.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_assign_succeeds_after_recovery_refreshes_token(client, mocker, monkeypatch):
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "1")
+    monkeypatch.setenv("COLAB_CLI_RETRY_BACKOFF", "0")
+    get = mocker.patch.object(
+        client,
+        "_get_assignment",
+        side_effect=[pending_assignment("first"), pending_assignment("fresh")],
+    )
+    result = PostAssignmentResponse(
+        accelerator="NONE",
+        endpoint="new",
+        variant=0,
+        runtimeProxyInfo={
+            "token": "proxy",
+            "tokenExpiresInSeconds": 3600,
+            "url": "http://backend",
+        },
+    )
+    post = mocker.patch.object(
+        client,
+        "_post_assignment",
+        side_effect=[requests.exceptions.ReadTimeout("pending"), result],
+    )
+    mocker.patch("time.sleep")
+    notebook = uuid.uuid4()
+    assert client.assign(notebook) is result
+    assert get.call_count == 2
+    assert [call.args[:2] for call in post.call_args_list] == [
+        (notebook, "first"),
+        (notebook, "fresh"),
+    ]
+
+
+def test_assign_retries_can_be_disabled(client, mocker, monkeypatch):
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "0")
+    get = mocker.patch.object(
+        client, "_get_assignment", return_value=pending_assignment()
+    )
+    post = mocker.patch.object(
+        client,
+        "_post_assignment",
+        side_effect=requests.exceptions.ReadTimeout("pending"),
+    )
+    sleep = mocker.patch("time.sleep")
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        client.assign(uuid.uuid4())
+    get.assert_called_once()
+    post.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_client_assign_412_raises_too_many_assignments(client, mock_session):
+    """A 412 on the POST /assign step should surface as
+    TooManyAssignmentsError, not the raw ColabRequestError."""
+    get_resp = MagicMock()
+    get_resp.ok = True
+    get_resp.text = ")]}'\n" + json.dumps(
+        {"acc": "NONE", "nbh": "some_nbh", "token": "xsrf_token", "variant": "DEFAULT"}
+    )
+
+    post_resp = MagicMock()
+    post_resp.ok = False
+    post_resp.status_code = 412
+    post_resp.reason = "Precondition Failed"
+    post_resp.text = "Precondition Failed"
+
+    mock_session.request.side_effect = [get_resp, post_resp]
+
+    with pytest.raises(TooManyAssignmentsError):
+        client.assign(uuid.uuid4())
+
+
+def test_public_client_list_assignments(mock_session):
+    public_client = Client(Prod(), mock_session, use_public_api=True)
+    resp = MagicMock()
+    resp.ok = True
+    resp.text = json.dumps(
+        {
+            "runtimes": [
+                {
+                    "name": "runtimes/r1",
+                    "connectionInfo": {
+                        "expireTime": "2026-09-24T19:00:00Z",
+                        "endpoint": "e1",
+                        "url": "u1",
+                        "token": "t1",
+                    },
+                    "runtimeSpec": {
+                        "variant": "VARIANT_CPU",
+                        "accelerator": "NONE",
+                        "shape": "SHAPE_STANDARD",
+                    },
+                }
+            ]
+        }
+    )
+
+    mock_session.request.return_value = resp
+
+    res = public_client.list_assignments()
+
+    assert len(res) == 1
+    assert res[0].endpoint == "e1"
+    assert "/v1beta/runtimes" in mock_session.request.call_args.args[1]
+
+
+@pytest.mark.parametrize("accelerator, expected", [(Accelerator.A100, True), (Accelerator.L4, False)])
+def test_client_assign_high_ram_wire_shape(client, mock_session, accelerator, expected):
+    get_resp = MagicMock()
+    get_resp.ok = True
+    get_resp.text = ")]}'\n" + json.dumps(
+        {"acc": "NONE", "nbh": "some_nbh", "token": "xsrf_token", "variant": "DEFAULT"}
+    )
+    post_resp = MagicMock()
+    post_resp.ok = True
+    post_resp.text = ")]}'\n" + json.dumps(
+        {
+            "accelerator": accelerator.value,
+            "endpoint": "new_endpoint",
+            "runtimeProxyInfo": {
+                "token": "proxy_token",
+                "tokenExpiresInSeconds": 3600,
+                "url": "http://backend",
+            },
+            "variant": 1,
+        }
+    )
+    mock_session.request.side_effect = [get_resp, post_resp]
+
+    client.assign(
+        uuid.uuid4(),
+        variant=Variant.GPU,
+        accelerator=accelerator,
+        shape=Shape.HIGH_RAM,
+    )
+
+    get_url = mock_session.request.call_args_list[0].args[1]
+    post_url = mock_session.request.call_args_list[1].args[1]
+    for url in (get_url, post_url):
+        if expected:
+            assert "shape=hm" in url
+        else:
+            assert "shape=" not in url
+
+
+@pytest.mark.parametrize("shape", [None, Shape.STANDARD])
+def test_client_assign_url_omits_shape_for_standard(client, mock_session, shape):
+    get_resp = MagicMock()
+    get_resp.ok = True
+    get_resp.text = ")]}'\n" + json.dumps(
+        {"acc": "NONE", "nbh": "some_nbh", "token": "xsrf_token", "variant": "DEFAULT"}
+    )
+    post_resp = MagicMock()
+    post_resp.ok = True
+    post_resp.text = ")]}'\n" + json.dumps(
+        {
+            "accelerator": "NONE",
+            "endpoint": "new_endpoint",
+            "runtimeProxyInfo": {
+                "token": "proxy_token",
+                "tokenExpiresInSeconds": 3600,
+                "url": "http://backend",
+            },
+            "variant": 0,
+        }
+    )
+    mock_session.request.side_effect = [get_resp, post_resp]
+
+    client.assign(uuid.uuid4(), shape=shape)
+
+    get_url = mock_session.request.call_args_list[0].args[1]
+    assert "shape=" not in get_url
+    post_url = mock_session.request.call_args_list[1].args[1]
+    assert "shape=" not in post_url
+
+
+def test_public_models_connection_info_and_operation():
+    info = ConnectionInfo(
+        expireTime="2026-09-24T19:00:00Z", url="https://u1", token="t1"
+    )
+    assert info.endpoint is None
+
+    op = Operation(
+        name="operations/op1",
+        done=True,
+        error=Status(
+            code=9, message="quota exceeded", details=[{"reason": "NO_RUNTIMES"}]
+        ),
+    )
+    assert op.name == "operations/op1"
+    assert op.done is True
+    assert op.error.code == 9
+    assert op.error.details[0]["reason"] == "NO_RUNTIMES"
+
+
+def test_check_api_access_caches_results(tmp_path, mock_session):
+    from colab_cli.state import SettingsStore
+
+    store = SettingsStore(str(tmp_path / "settings.json"))
+    c = Client(Prod(), mock_session, settings_store=store)
+
+    pub_resp = MagicMock(ok=False, status_code=403, reason="Forbidden", text="denied")
+    tun_resp = MagicMock(ok=True, text=")]}'\n" + json.dumps({"assignments": []}))
+    mock_session.request.side_effect = [pub_resp, tun_resp]
+
+    pub_ok, tun_ok = c.check_api_access()
+
+    assert pub_ok is False
+    assert tun_ok is True
+    saved = store.load()
+    assert saved.public_api_supported is False
+    assert saved.tunnel_api_supported is True
+
+
+def test_issue_request_auth_error_uses_cached_support_for_hint(tmp_path, mock_session):
+    from colab_cli.state import Settings, SettingsStore
+
+    store = SettingsStore(str(tmp_path / "settings.json"))
+    store.save(Settings(public_api_supported=True, tunnel_api_supported=True))
+    c = Client(Prod(), mock_session, settings_store=store)
+
+    resp = MagicMock(ok=False, status_code=403, reason="Forbidden", text="denied")
+    mock_session.request.return_value = resp
+
+    with pytest.raises(ColabRequestError) as exc:
+        c._issue_request("https://colaboratory.googleapis.com/v1beta/runtimes")
+
+    assert "--no-public-api" in str(exc.value)
+    assert store.load().public_api_supported is False
+
+    store.save(Settings(public_api_supported=True, tunnel_api_supported=True))
+    with pytest.raises(ColabRequestError) as exc2:
+        c._issue_request("https://colab.research.google.com/tun/m/assignments")
+
+    assert "--public-api" in str(exc2.value)
+    assert store.load().tunnel_api_supported is False

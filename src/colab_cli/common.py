@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from datetime import datetime, timedelta, UTC
 import logging
 import logging.handlers
 import os
@@ -25,10 +26,19 @@ from typing import Any
 import typer
 
 from colab_cli.auth import AuthProvider, get_credentials
-from colab_cli.client import Client, Prod
+from colab_cli.client import Client, Prod, RuntimeProxyInfo
 from colab_cli.history import HistoryLogger
 from colab_cli.private_files import ensure_private_directory, ensure_private_file
-from colab_cli.state import StateStore, SettingsStore
+from colab_cli.state import SessionState, StateStore, SettingsStore
+
+
+TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
+
+
+def _apply_proxy_info(s: SessionState, info: RuntimeProxyInfo):
+    s.token = info.token
+    s.url = info.url
+    s.token_expires_at = info.expires_at()
 
 
 class State:
@@ -40,6 +50,7 @@ class State:
         self.logtostderr = False
         self.auth_provider = AuthProvider.OAUTH2
         self.durable_wrappers = False
+        self.use_public_api: bool | None = None
         self._client = None
         self._store = None
         self._settings_store = None
@@ -79,7 +90,10 @@ class State:
                 creds = get_credentials(
                     self.client_oauth_config, provider=self.auth_provider
                 )
-            self._client = Client(Prod(), creds)
+            use_public = self.use_public_api
+            if use_public is None:
+                use_public = self.settings_store.load().use_public_api
+            self._client = Client(Prod(), creds, use_public_api=use_public, settings_store=self.settings_store)
         return self._client
 
     def prune_session(self, name: str):
@@ -91,6 +105,34 @@ class State:
         if self._sessions and name in self._sessions:
             del self._sessions[name]
         self.history.log_event(name, "session_terminated", {"reason": "pruned"})
+
+    def get_session(
+        self, name: str, ignore_missing_session: bool = False
+    ) -> SessionState | None:
+        """Load a session, refreshing its runtime proxy token if it's near expiry.
+
+        A session is missing if it's unknown locally or its assignment is gone
+        server-side (in which case it's pruned). Missing sessions print an error
+        and exit, unless ignore_missing_session is set, in which case this
+        returns None.
+        """
+        s = self.store.get(name)
+        if s and (
+            not s.token_expires_at
+            or s.token_expires_at - datetime.now(UTC) <= TOKEN_REFRESH_MARGIN
+        ):
+            by_endpoint = {a.endpoint: a for a in self.client.list_assignments()}
+            if s.endpoint in by_endpoint:
+                _apply_proxy_info(s, by_endpoint[s.endpoint].runtime_proxy_info)
+                self.store.add(s)
+            else:
+                self.prune_session(name)
+                s = None
+
+        if s is None and not ignore_missing_session:
+            typer.echo(f"[colab] Session '{name}' not found.")
+            raise typer.Exit(1)
+        return s
 
     def sync_sessions(self, *, emit_diagnostics: bool = True):
         if self._sessions is not None:
@@ -107,7 +149,7 @@ class State:
             return self._sessions, assignments
 
         assignments = self.client.list_assignments()
-        active_endpoints = {a.endpoint for a in assignments}
+        active_endpoints = {a.endpoint: a for a in assignments}
 
         self._sessions = local_sessions
         pruned = 0
@@ -115,6 +157,9 @@ class State:
             if s.endpoint not in active_endpoints:
                 self.prune_session(name)
                 pruned += 1
+            else:
+                _apply_proxy_info(s, active_endpoints[s.endpoint].runtime_proxy_info)
+                self.store.add(s)
 
         if pruned > 0 and emit_diagnostics:
             typer.echo(f"[colab] Pruned {pruned} stale local session(s).")
@@ -174,26 +219,47 @@ def kill_process(pid: int):
         logging.debug(f"Failed to kill process {pid}")
 
 
-class _CredentialRedactionFilter(logging.Filter):
-    _patterns = (
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
-        re.compile(
-            r"(?i)([?&](?:access_token|refresh_token|id_token|token|code|"
-            r"colab-runtime-proxy-token|x-goog-colab-token)=)[^&#\s]+"
-        ),
-        re.compile(
-            r"(?i)((?:authorization|proxy-authorization|cookie|set-cookie|"
-            r"access_token|refresh_token|id_token|client_secret|token|code)"
-            r"\s*[:=]\s*)[^,\s}\]]+"
-        ),
-    )
+_SENSITIVE_FIELD_PATTERN = r"(?:[\w-]*token|code|code_verifier|client_secret)"
+# Each alternative has exactly one capturing group, the prefix to keep:
+# _RedactingFormatter keeps m.group(m.lastindex or 0) and masks the rest.
+# Grouped value repeats are possessive (++) so long values use constant memory.
+_SECRET_RE = re.compile(
+    rf"""
+    # Credential header in a dict, tuple, bytes or raw line; keeps the scheme.
+    (\b(?:authorization|cookie|set-cookie|x-colab-runtime-proxy-token
+        |x-goog-colab-token)(?:['"]?\s*:|['"]\s*,)\s*(?:b?['"])?
+        (?:(?:bearer|basic)\s+)?)[^'"\r\n]+
+    # Quoted token key in JSON or a dict repr, also bytes or escaped JSON; the
+    # value runs through JSON escapes like \/ up to a quote, escaped or not.
+    |((?<![\w-])b?\\?['"]{_SENSITIVE_FIELD_PATTERN}\\?['"]\s*:\s*b?\\?['"])
+        (?:[^'"\\]|\\[^'"])++
+    # Token key in a URL query or form body, also percent- or JSON-escaped
+    # (%3D, %253D, \u003d), at a word start or after %XX, %25XX or \uXXXX.
+    |((?:(?<![\w-])|(?<=%[0-9a-f]{{2}})|(?<=%25[0-9a-f]{{2}})
+        |(?<=\\u[0-9a-f]{{4}}))
+        {_SENSITIVE_FIELD_PATTERN}(?:=|%(?:25)?3D|\\u003d))
+        (?:[^&\s'"#%]|%(?!(?:25)?26)[0-9a-f]{{2}})++
+    # Bearer or Basic credential anywhere in free text.
+    |(\b(?:bearer|basic)\s+)[\w.~+/=-]{{8,}}
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 
+
+class _RedactingFormatter(logging.Formatter):
+    """Formatter that masks tokens, auth headers and cookies in its output."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _SECRET_RE.sub(
+            lambda m: m.group(m.lastindex or 0) + "<redacted>", super().format(record)
+        )
+
+
+class _CredentialRedactionFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        rendered = record.getMessage()
-        for pattern in self._patterns:
-            replacement = r"\1<redacted>" if pattern.groups else "<redacted>"
-            rendered = pattern.sub(replacement, rendered)
-        record.msg = rendered
+        record.msg = _SECRET_RE.sub(
+            lambda match: match.group(match.lastindex or 0) + "<redacted>", record.getMessage()
+        )
         record.args = ()
         return True
 
@@ -220,6 +286,7 @@ def setup_logging(log_to_stderr: bool):
     for noisy_logger in ("urllib3", "requests", "websocket", "google.auth"):
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
+    logging.getLogger("jupyter_kernel_client").setLevel(logging.INFO)
     log_dir = os.path.expanduser("~/.config/colab-cli")
     ensure_private_directory(log_dir, harden_existing=True)
     log_path = str(Path(log_dir) / "colab.log")
@@ -243,7 +310,7 @@ def setup_logging(log_to_stderr: bool):
         file_handler_any: Any = file_handler
         file_handler_any._colab_cli_handler = True
         file_handler.addFilter(_CredentialRedactionFilter())
-        file_handler.setFormatter(logging.Formatter(log_format))
+        file_handler.setFormatter(_RedactingFormatter(log_format))
         logger.addHandler(file_handler)
 
     has_stream = any(
@@ -256,5 +323,5 @@ def setup_logging(log_to_stderr: bool):
         stream_handler_any._colab_cli_handler = True
         stream_handler_any._colab_cli_stderr_handler = True
         stream_handler.addFilter(_CredentialRedactionFilter())
-        stream_handler.setFormatter(logging.Formatter(log_format))
+        stream_handler.setFormatter(_RedactingFormatter(log_format))
         logger.addHandler(stream_handler)

@@ -51,8 +51,8 @@ def consumption_user_info_from_tunnel(ccu: CcuInfo) -> ConsumptionUserInfo:
 def format_consumption_status(info: ConsumptionUserInfo) -> str:
     """Render compute unit balance, burn rate, and assignment count for humans."""
     lines = [
-        f"Compute units balance: {info.paid_compute_units_balance:.2f} CCU",
-        f"Consumption rate: {info.consumption_rate_hourly:.2f} CCU/hr",
+        f"Current balance: {info.paid_compute_units_balance:.2f} compute units",
+        f"Usage rate: {info.consumption_rate_hourly:.2f}/hr",
         f"Active assignments: {info.assignments_count}",
     ]
     if info.consumption_rate_hourly > 0 and info.paid_compute_units_balance > 0:

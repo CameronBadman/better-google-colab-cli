@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import requests
 import os
 import subprocess
 import sys
@@ -41,7 +42,11 @@ from better_colab.session_commands import (
 from colab_cli.client import (
     Accelerator,
     ColabRequestError,
+    TooManyAssignmentsError,
+    Shape,
+    Assignment,
     PostAssignmentResponse,
+    RuntimeProxyInfo,
     Variant,
     resolve_assign_shape,
 )
@@ -130,12 +135,12 @@ def _format_session_line(
     return " | ".join(parts)
 
 
-SUPPORTED_GPUS: dict[str, Accelerator] = {
-    "a100": Accelerator.A100,
-    "h100": Accelerator.H100,
-    "l4": Accelerator.L4,
+SUPPORTED_GPUS = {
     "t4": Accelerator.T4,
+    "l4": Accelerator.L4,
     "g4": Accelerator.G4,
+    "h100": Accelerator.H100,
+    "a100": Accelerator.A100,
 }
 SUPPORTED_TPUS: dict[str, Accelerator] = {
     "v5e1": Accelerator.V5E1,
@@ -200,6 +205,101 @@ def resolve_accelerator(
     return Variant.DEFAULT, Accelerator.NONE
 
 
+def _parse_accelerator(
+    value: str, mapping: dict[str, Accelerator], flag: str
+) -> Accelerator:
+    """Look up an accelerator, raises for unknown values."""
+    accelerator = mapping.get(value.lower())
+    if accelerator is None:
+        supported = ", ".join(name.upper() for name in mapping)
+        raise typer.BadParameter(
+            f"unsupported value {value!r}. Supported: {supported}.",
+            param_hint=flag,
+        )
+    return accelerator
+
+
+def resolve_runtime_options(
+    gpu: str | None = None,
+    tpu: str | None = None,
+    *,
+    high_mem: bool = False,
+) -> tuple[Variant, Accelerator, Shape]:
+    """Map CLI flags to backend variant, accelerator, and machine shape."""
+    if gpu and tpu:
+        raise typer.BadParameter("Options --gpu and --tpu are mutually exclusive.")
+    if tpu:
+        variant = Variant.TPU
+        accelerator = _parse_accelerator(tpu, SUPPORTED_TPUS, "--tpu")
+    elif gpu:
+        variant = Variant.GPU
+        accelerator = _parse_accelerator(gpu, SUPPORTED_GPUS, "--gpu")
+    else:
+        variant = Variant.DEFAULT
+        accelerator = Accelerator.NONE
+
+    shape = resolve_assign_shape(variant, accelerator, high_mem=high_mem)
+    return variant, accelerator, shape
+
+
+def assign_runtime(
+    client,
+    *,
+    variant: Variant,
+    accelerator: Accelerator,
+    shape: Shape | None,
+) -> PostAssignmentResponse | Assignment:
+    """Allocate a runtime via ``client.assign`` with actionable error handling."""
+    try:
+        return client.assign(
+            uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+        )
+    except TooManyAssignmentsError:
+        typer.echo(
+            "[colab] Allocation refused (precondition failed). This can mean "
+            "too many active sessions, or a temporary usage or capacity "
+            "limit for the requested runtime. Run `colab stop` to free up a "
+            "session, wait and retry, or try a different accelerator.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except requests.exceptions.ReadTimeout:
+        hardware = _hardware_label(accelerator.value)
+        typer.echo(
+            f"[colab] Allocation request for {hardware} timed out. "
+            "Run `colab sessions` to check if an assignment succeeded on the "
+            "server, or set COLAB_CLI_REQUEST_TIMEOUT to allow a longer wait.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except ColabRequestError as e:
+        status = get_status_code(e)
+        if status == 400 and accelerator != Accelerator.NONE:
+            typer.echo(
+                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
+                "You may not have quota or entitlement for this accelerator on "
+                "your account. Try a different one (e.g. --gpu T4) or omit "
+                "--gpu/--tpu for a CPU runtime.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+        if status in (502, 503, 504):
+            hardware = _hardware_label(accelerator.value)
+            shape_hint = " or omit --high-mem" if shape == Shape.HIGH_RAM else ""
+            typer.echo(
+                f"[colab] Backend returned HTTP {status} while allocating "
+                f"{hardware}. If this is a newly entitled or first-time Colab "
+                "account, open https://colab.research.google.com/ once in a "
+                "browser to accept the Colab Terms of Service. Otherwise, "
+                "capacity for this runtime may be temporarily unavailable; "
+                f"wait and retry, try another accelerator{shape_hint}, or "
+                "check `colab sessions`.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+        raise
+
+
 def new(
     session: Annotated[
         str | None, typer.Option("-s", "--session", help="Session name")
@@ -260,9 +360,17 @@ def new(
     if not json_output:
         typer.echo(f"[colab] Creating session '{name}'...")
     try:
-        res = state.client.assign(
-            uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+        if json_output:
+            res = state.client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+        else:
+            res = assign_runtime(state.client, variant=variant, accelerator=accelerator, shape=shape)
+    except (TooManyAssignmentsError, requests.exceptions.ReadTimeout) as error:
+        emit_json_error(
+            "SESSION_LIMIT" if isinstance(error, TooManyAssignmentsError) else "ALLOCATION_UNKNOWN",
+            "Allocation refused or timed out; check assignments before retrying",
+            exit_code=ExitCode.UNAVAILABLE, retryable=False, suggested_action="list_sessions",
         )
+        raise
     except ColabRequestError as e:
         # The Colab backend returns 400 when the caller is not entitled to the
         # requested accelerator (e.g. no A100 quota). Translate that to a
@@ -326,6 +434,9 @@ def new(
         token=token,
         url=url,
         endpoint=endpoint,
+        token_expires_at=res.runtime_proxy_info.expires_at()
+        if isinstance(getattr(res, "runtime_proxy_info", None), RuntimeProxyInfo) else None,
+        machine_shape="HIGH_RAM" if shape == Shape.HIGH_RAM else "STANDARD",
         variant=variant.value,
         accelerator=accelerator.value,
     )
@@ -406,15 +517,18 @@ def restart_kernel(
         if json_output
         else state.resolve_session(session)
     )
-    s = state.store.get(name)
-    if s is None and json_output:
-        emit_json_error(
-            "SESSION_NOT_FOUND",
-            f"Session '{name}' not found",
-            exit_code=ExitCode.NOT_FOUND,
-            retryable=False,
-            suggested_action="list_sessions",
-        )
+    s = state.get_session(name, ignore_missing_session=True)
+    if s is None:
+        if json_output:
+            emit_json_error(
+                "SESSION_NOT_FOUND",
+                f"Session '{name}' not found",
+                exit_code=ExitCode.NOT_FOUND,
+                retryable=False,
+                suggested_action="list_sessions",
+            )
+        typer.echo(f"Session '{name}' not found", err=True)
+        raise typer.Exit(1)
 
     def on_started(kid):
         s.kernel_id = kid
@@ -569,7 +683,8 @@ def status(
                     suggested_action="list_sessions",
                 )
             else:
-                typer.echo(f"[colab] Session '{session}' not found.")
+                typer.echo(f"[colab] Session '{session}' not found.", err=True)
+                raise typer.Exit(1)
         return
 
     local_sessions, _ = state.sync_sessions(emit_diagnostics=not json_output)
@@ -601,6 +716,7 @@ def stop(
         str | None, typer.Option("-s", "--session", help="Session name")
     ] = None,
     endpoint: Annotated[str | None, typer.Option("--endpoint")] = None,
+    all_sessions: Annotated[bool, typer.Option("--all", help="Stop all locally tracked sessions.")] = False,
     output_format: Annotated[
         str,
         typer.Option("--format", help="Output format: text or json"),
@@ -608,6 +724,26 @@ def stop(
 ):
     """Stop a session"""
     from colab_cli.common import state
+
+    if all_sessions:
+        json_output = wants_json(output_format)
+        if session is not None or endpoint is not None:
+            raise typer.BadParameter("Cannot use --all with -s/--session or --endpoint.")
+        if state.durable_wrappers:
+            with _client_from_cli_state() as client:
+                names = [item.name for item in client.list_sessions().sessions]
+                for name in names:
+                    client.stop_session(name)
+        else:
+            tracked = state.store.list()
+            names = list(tracked)
+            for name, tracked_session in tracked.items():
+                _stop_tracked_session(name, tracked_session)
+        if json_output:
+            emit_json_success({"stopped": names})
+        else:
+            typer.echo(f"[colab] Stopped {len(names)} session(s).")
+        return
 
     if state.durable_wrappers or endpoint is not None:
 
@@ -650,11 +786,22 @@ def stop(
                 suggested_action="list_sessions",
             )
         else:
-            typer.echo(f"[colab] Session '{name}' not found.")
+            typer.echo(f"[colab] Session '{name}' not found.", err=True)
+            raise typer.Exit(1)
         return
 
     if not json_output:
         typer.echo(f"[colab] Stopping session '{name}'...")
+    _stop_tracked_session(name, s)
+    if json_output:
+        emit_json_success({"name": name, "stopped": True})
+    else:
+        typer.echo("[colab] Session terminated.")
+
+
+def _stop_tracked_session(name: str, s: SessionState) -> None:
+    from colab_cli.common import state
+
     if s.keep_alive_pid:
         from colab_cli.common import kill_process
 
@@ -667,10 +814,6 @@ def stop(
     state.client.unassign(s.endpoint)
     state.store.remove(name)
     state.history.log_event(name, "session_terminated", {"reason": "user_requested"})
-    if json_output:
-        emit_json_success({"name": name, "stopped": True})
-    else:
-        typer.echo("[colab] Session terminated.")
 
 
 def _durable_session_name(client, requested: str | None) -> str:
@@ -818,6 +961,7 @@ def keep_alive(
 
 def register(app: typer.Typer):
     app.command()(new)
+    app.command(name="start", hidden=True)(new)
     app.command(name="sessions")(sessions_command)
     app.command(name="restart-kernel")(restart_kernel)
     app.command()(status)

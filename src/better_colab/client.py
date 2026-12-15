@@ -96,7 +96,9 @@ class BetterColabClient:
         oauth_config_path: str | os.PathLike[str] | None = None,
         token_path: str | os.PathLike[str] | None = None,
         paths: StatePaths | None = None,
+        use_public_api: bool | None = None,
     ):
+        self.use_public_api = use_public_api
         self.paths = paths or StatePaths.discover()
         self.profile = ProfileSpec.from_values(
             config_path=config_path,
@@ -809,7 +811,10 @@ class BetterColabClient:
     def list_remote_sessions(self) -> RemoteSessionListResult:
         """Read control-plane assignments without autostarting the controller."""
         try:
-            assignments = self._control_client().list_assignments()
+            control = self._control_client()
+            if self.use_public_api is not None:
+                control.use_public_api = self.use_public_api
+            assignments = control.list_assignments()
         except (Exception, SystemExit) as error:
             raise api_error(
                 "REMOTE_LIST_FAILED",

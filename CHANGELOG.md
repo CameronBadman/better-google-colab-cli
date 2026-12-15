@@ -12,6 +12,16 @@ and is retained for attribution.
 
 ## [Unreleased]
 
+### Upstream integration (2026-12-15)
+
+- Integrated Google Colab CLI through `c8e05b6` with Better Colab's durable
+  sessions, profile isolation and explicit update checks. Added SSH command
+  support, public API session listing, opt-in keyring storage and `--env`.
+- Omit unsupported high-memory parameters on L4 and other fixed configurations.
+  Reconcile uncertain assignment requests before an explicitly enabled retry.
+- Detect dead kernels and use idle timeouts for direct execution. Validate
+  `stop --all` arguments before accessing sessions.
+
 ### Fixed
 
 - Controller-owned SQLite connection and profile/worker views prevent POSIX

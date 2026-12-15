@@ -202,7 +202,7 @@ def test_cli_status(mock_store, mock_common_state):
     # Test with missing session
     mock_store.get.return_value = None
     result = runner.invoke(app, ["status", "-s", "missing"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Session 'missing' not found" in result.output
 
     # Test list all sessions: same unified format
@@ -253,6 +253,13 @@ def test_cli_session_resolution(mock_store, mock_common_state):
     result = runner.invoke(app, ["stop"])
     assert result.exit_code == 0
     mock_store.remove.assert_called_with("unique-session")
+
+
+@pytest.mark.parametrize("args", [["--format", "invalid"], ["-s", "s1"], ["--endpoint", "ep"]])
+def test_stop_all_rejects_invalid_options_before_access(mock_store, mock_common_state, args):
+    result = runner.invoke(app, ["stop", "--all", *args])
+    assert result.exit_code != 0
+    mock_store.list.assert_not_called()
 
 
 def test_cli_stop(mock_client, mock_store, mock_common_state):

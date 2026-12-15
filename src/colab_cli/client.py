@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from enum import Enum, StrEnum
 import json
 import logging
+import os
+import time
+from datetime import datetime, timedelta, UTC
 import re
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
@@ -55,6 +58,7 @@ DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (15.0, 60.0)
 class ColabEnvironment(abc.ABC):
     domain: str
     api: str
+    public_api: str = "https://colaboratory.googleapis.com"
 
 
 @dataclass
@@ -99,6 +103,9 @@ class Shape(int, Enum):
     HIGH_RAM = 1
 
 
+HIGH_MEM_MACHINES = frozenset({Accelerator.NONE, Accelerator.T4, Accelerator.A100})
+
+
 def resolve_assign_shape(
     variant: Variant | None,
     accelerator: Accelerator | None,
@@ -106,8 +113,7 @@ def resolve_assign_shape(
 ) -> Shape:
     """Resolve the requested machine shape for a Colab assignment.
 
-    Returns ``Shape.HIGHMEM`` when ``high_mem`` is True and ``Shape.STANDARD``
-    otherwise. Rejects contradictory variant/accelerator pairs.
+    Use high RAM only on machines offering a separate shape. Rejects contradictory variant/accelerator pairs.
     """
     if (
         variant == Variant.DEFAULT
@@ -117,7 +123,7 @@ def resolve_assign_shape(
         raise ValueError(
             f"Accelerator '{accelerator.value}' cannot be combined with DEFAULT variant"
         )
-    if high_mem:
+    if high_mem and (accelerator is None or accelerator in HIGH_MEM_MACHINES):
         return Shape.HIGHMEM
     return Shape.STANDARD
 
@@ -126,6 +132,13 @@ class RuntimeProxyInfo(BaseModel):
     token: str
     token_expires_in_seconds: int = Field(..., alias="tokenExpiresInSeconds")
     url: str
+
+
+    def expires_at(self) -> datetime:
+        """Absolute expiry; call right after receiving the response."""
+        return datetime.now(UTC) + timedelta(
+            seconds=self.token_expires_in_seconds
+        )
 
 
 class RuntimeProxyTokenResponse(BaseModel):
@@ -144,6 +157,57 @@ class ListedAssignment(BaseModel):
 
 class ListedAssignments(BaseModel):
     assignments: list[ListedAssignment]
+
+
+class PublicVariant(StrEnum):
+    VARIANT_UNSPECIFIED = "VARIANT_UNSPECIFIED"
+    VARIANT_CPU = "VARIANT_CPU"
+    VARIANT_GPU = "VARIANT_GPU"
+    VARIANT_TPU = "VARIANT_TPU"
+
+
+class PublicShape(StrEnum):
+    SHAPE_UNSPECIFIED = "SHAPE_UNSPECIFIED"
+    SHAPE_STANDARD = "SHAPE_STANDARD"
+    SHAPE_HIGHMEM = "SHAPE_HIGHMEM"
+
+
+class ConnectionInfo(BaseModel):
+    expire_time: str = Field(..., alias="expireTime")
+    endpoint: str | None = None
+    url: str
+    token: str
+
+
+class RuntimeSpecKey(BaseModel):
+    variant: PublicVariant
+    accelerator: str
+    shape: PublicShape
+
+
+class Runtime(BaseModel):
+    name: str
+    version: str | None = None
+    connection_info: ConnectionInfo = Field(..., alias="connectionInfo")
+    runtime_spec: RuntimeSpecKey = Field(..., alias="runtimeSpec")
+
+
+class ListRuntimesResponse(BaseModel):
+    runtimes: list[Runtime] | None = None
+
+
+class Status(BaseModel):
+    code: int | None = None
+    message: str | None = None
+    details: list[dict] | None = None
+
+
+class Operation(BaseModel):
+    name: str | None = None
+    done: bool | None = None
+    metadata: dict | None = None
+    error: Status | None = None
+    response: dict | None = None
 
 
 class PostAssignmentResponse(BaseModel):
@@ -193,11 +257,31 @@ class TooManyAssignmentsError(Exception):
 
 
 class Client:
-    def __init__(self, env: ColabEnvironment, session, logger=None):
+    def __init__(self, env: ColabEnvironment, session, logger=None, *, use_public_api: bool = False, settings_store=None):
+        self.settings_store = settings_store
+        self.use_public_api = use_public_api
+        self.colab_public_api = env.public_api
         self.colab_domain = env.domain
         self.colab_api_domain = env.api
         self.session = session
         self.logger = logger or logging.getLogger(__name__)
+
+    def _auth_error_hint(self, endpoint: str, status_code: int) -> str:
+        if status_code not in (401, 403) or self.settings_store is None:
+            return ""
+        host = urlparse(endpoint).hostname
+        settings = self.settings_store.load()
+        if host == urlparse(self.colab_public_api).hostname:
+            settings.public_api_supported = False
+            self.settings_store.save(settings)
+            if settings.tunnel_api_supported:
+                return " (Public API access denied; pass --no-public-api to use the tunnel API)"
+        elif host == urlparse(self.colab_domain).hostname:
+            settings.tunnel_api_supported = False
+            self.settings_store.save(settings)
+            if settings.public_api_supported:
+                return " (Tunnel API access denied; pass --public-api to use the Public API)"
+        return " (Run 'colab test-public-api' or 'colab whoami' to check auth access)"
 
     def _strip_xssi_prefix(self, v: str) -> str:
         if not v.startswith(XSSI_PREFIX):
@@ -245,7 +329,9 @@ class Client:
         ):
             kwargs["json"] = {}
 
-        kwargs.setdefault("timeout", DEFAULT_HTTP_TIMEOUT)
+        if "timeout" not in kwargs:
+            timeout = os.getenv("COLAB_CLI_REQUEST_TIMEOUT")
+            kwargs["timeout"] = float(timeout) if timeout else DEFAULT_HTTP_TIMEOUT
         response = self.session.request(
             method, endpoint, headers=request_headers, params=params, **kwargs
         )
@@ -262,7 +348,8 @@ class Client:
         )
         if not response.ok:
             raise ColabRequestError(
-                f"Failed to issue request {method} {safe_endpoint}: {response.reason}",
+                f"Failed to issue request {method} {safe_endpoint}: {response.reason}"
+                + self._auth_error_hint(endpoint, response.status_code),
                 request=response.request,
                 response=response,
                 response_body=response.text,
@@ -278,10 +365,85 @@ class Client:
             return
         return TypeAdapter(schema).validate_python(json.loads(body))
 
+    def check_api_access(self) -> tuple[bool, bool]:
+        settings = self.settings_store.load() if self.settings_store else None
+        results = []
+        for probe in (self._list_assignments_public, self._list_assignments_tunnel):
+            try:
+                probe()
+            except (ColabRequestError, requests.RequestException, ValueError):
+                results.append(False)
+            else:
+                results.append(True)
+        if settings is not None:
+            settings.public_api_supported, settings.tunnel_api_supported = results
+            self.settings_store.save(settings)
+        return results[0], results[1]
+
     def list_assignments(self) -> list[ListedAssignment]:
+        if self.use_public_api:
+            return self._list_assignments_public()
+        return self._list_assignments_tunnel()
+
+    def _list_assignments_tunnel(self) -> list[ListedAssignment]:
         url = urljoin(self.colab_domain, f"{TUN_ENDPOINT}/assignments")
         assignments = self._issue_request(url, schema=ListedAssignments)
         return assignments.assignments
+
+    def _list_assignments_public(self) -> list[ListedAssignment]:
+        url = urljoin(self.colab_public_api, "/v1beta/runtimes")
+        resp = self._issue_request(url, schema=ListRuntimesResponse)
+        if resp is None:
+            raise ValueError("Missing runtime list response")
+        if not resp.runtimes:
+            return []
+
+        assignments = []
+        for r in resp.runtimes:
+            if r.runtime_spec.shape == PublicShape.SHAPE_HIGHMEM:
+                mapped_shape = Shape.HIGH_RAM
+            else:
+                mapped_shape = Shape.STANDARD
+
+            if r.runtime_spec.variant == PublicVariant.VARIANT_GPU:
+                mapped_variant = AssignmentVariant.GPU
+            elif r.runtime_spec.variant == PublicVariant.VARIANT_TPU:
+                mapped_variant = AssignmentVariant.TPU
+            else:
+                mapped_variant = AssignmentVariant.DEFAULT
+
+            try:
+                mapped_accelerator = Accelerator(r.runtime_spec.accelerator)
+            except ValueError:
+                mapped_accelerator = Accelerator.NONE
+
+            expires_in = 3600
+            try:
+                dt = datetime.fromisoformat(
+                    r.connection_info.expire_time.replace("Z", "+00:00")
+                )
+                now = datetime.now(UTC)
+                expires_in = max(0, int((dt - now).total_seconds()))
+            except ValueError:
+                expires_in = 0
+
+            proxy_info = RuntimeProxyInfo(
+                token=r.connection_info.token,
+                tokenExpiresInSeconds=expires_in,
+                url=r.connection_info.url,
+            )
+
+            assignments.append(
+                ListedAssignment(
+                    accelerator=mapped_accelerator,
+                    endpoint=r.connection_info.endpoint
+                    or r.name.removeprefix("runtimes/"),
+                    variant=mapped_variant,
+                    machineShape=mapped_shape,
+                    runtimeProxyInfo=proxy_info,
+                )
+            )
+        return assignments
 
     def refresh_runtime_proxy_info(self, endpoint: str) -> RuntimeProxyInfo | None:
         """Mint a fresh runtime proxy token (and URL) for an active assignment."""
@@ -358,18 +520,36 @@ class Client:
         if isinstance(assignment, Assignment):
             return assignment
 
-        try:
-            res = self._post_assignment(
-                notebook_hash,
-                assignment.token,
-                variant,
-                accelerator,
-                shape=shape,
-            )
-        except ColabRequestError as e:
-            if get_status_code(e) == 412:
-                raise TooManyAssignmentsError(str(e)) from e
-            raise e
+        retries = max(0, int(os.getenv("COLAB_CLI_ASSIGN_RETRIES", "0")))
+        backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10")))
+        for attempt in range(retries + 1):
+            try:
+                res = self._post_assignment(
+                    notebook_hash, assignment.token, variant, accelerator, shape
+                )
+                break
+            except (ColabRequestError, requests.exceptions.ReadTimeout) as e:
+                status = (
+                    get_status_code(e) if isinstance(e, ColabRequestError) else None
+                )
+                if status == 412:
+                    raise TooManyAssignmentsError(str(e)) from e
+                retryable = isinstance(
+                    e, requests.exceptions.ReadTimeout
+                ) or status in (502, 503, 504)
+                if not retryable or attempt >= retries:
+                    raise
+                delay = backoff * (2**attempt)
+                self.logger.warning(
+                    "Assignment request failed; retrying in %.0fs", delay
+                )
+                time.sleep(delay)
+                # Reconcile an uncertain POST before submitting the same request again.
+                assignment = self._get_assignment(
+                    notebook_hash, variant, accelerator, shape
+                )
+                if isinstance(assignment, Assignment):
+                    return assignment
 
         return res
 
@@ -386,8 +566,8 @@ class Client:
             params["variant"] = variant.value
         if accelerator:
             params["accelerator"] = accelerator.value
-        if shape is not None and shape != Shape.STANDARD:
-            params["shape"] = str(shape.value)
+        if shape == Shape.HIGH_RAM and (accelerator is None or accelerator in HIGH_MEM_MACHINES):
+            params["shape"] = "hm"
 
         req = requests.Request("GET", url, params=params)
         prep = req.prepare()

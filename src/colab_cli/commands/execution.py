@@ -48,7 +48,49 @@ FAILED_EXECUTION_STATES = {
 
 
 def is_stdin_tty():
-    return sys.stdin.isatty()
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+ENV_KEY_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def is_stdout_tty() -> bool:
+    """True if stdout is a terminal."""
+    return sys.stdout is not None and sys.stdout.isatty()
+
+
+def _parse_env_vars(env: list[str] | None) -> dict[str, str]:
+    """Parse repeatable --env KEY=VALUE entries into an ordered mapping."""
+    env_vars = {}
+    for item in env or []:
+        if "=" not in item:
+            typer.echo(
+                "[colab] Invalid --env value. Expected KEY=VALUE.",
+                err=True,
+            )
+            raise typer.Exit(2)
+
+        key, value = item.split("=", 1)
+        if not ENV_KEY_REGEX.fullmatch(key):
+            typer.echo(
+                f"[colab] Invalid --env key {key!r}. Expected a valid "
+                "environment variable name.",
+                err=True,
+            )
+            raise typer.Exit(2)
+
+        env_vars[key] = value
+    return env_vars
+
+
+def _build_env_prelude(env_vars: dict[str, str]) -> str:
+    """Build Python source that sets environment variables in the remote kernel."""
+    if not env_vars:
+        return ""
+
+    lines = ["import os"]
+    lines.extend(f"os.environ[{key!r}] = {value!r}" for key, value in env_vars.items())
+    return "\n".join(lines) + "\n"
 
 
 def save_output(outputs, cell):
@@ -258,6 +300,32 @@ def _durable_notebook_execution(
         raise typer.Exit(1)
 
 
+def _make_script_output_hook(output_image: str | None = None):
+    """Build an `output_hook` that renders outputs while giving `SystemExit` CPython UX.
+
+    IPython renders `SystemExit` with `"An exception has occurred, use %tb to
+    see the full traceback."` even for `sys.exit(0)`. Suppress that banner for
+    empty/None/integer exit codes (silent in CPython), and for a non-integer
+    message like `sys.exit("boom")` write only the message to stderr.
+    """
+
+    from colab_cli.commands.run import _is_systemexit
+
+    def hook(out):
+        if _is_systemexit(out):
+            evalue = (out.get("evalue") or "").strip()
+            if evalue not in ("", "None"):
+                try:
+                    int(evalue)
+                except ValueError:
+                    sys.stderr.write(f"{evalue}\n")
+                    sys.stderr.flush()
+            return
+        display_output(out, output_image)
+
+    return hook
+
+
 def exec_command(
     session: Annotated[
         str | None, typer.Option("-s", "--session", help="Session name")
@@ -270,8 +338,9 @@ def exec_command(
     ] = None,
     timeout: Annotated[
         float | None,
-        typer.Option("--timeout", help="Timeout in seconds for code execution"),
+        typer.Option("--timeout", help="Seconds: durable execution deadline, or direct kernel idle limit (0 disables idle limit)"),
     ] = 30.0,
+    env: Annotated[list[str] | None, typer.Option("--env", help="Set a non-secret KEY=VALUE in the kernel.")] = None,
     write_output: Annotated[
         bool,
         typer.Option(
@@ -281,10 +350,16 @@ def exec_command(
     ] = False,
 ):
     """Execute code in a session"""
+    from colab_cli.commands.run import _exit_code_from_outputs
+
+    env_vars = _parse_env_vars(env)
+    prelude = _build_env_prelude(env_vars)
     from colab_cli.common import state
 
     if state.durable_wrappers:
         if file and file.endswith(".ipynb"):
+            if env_vars:
+                raise typer.BadParameter("Use a setup cell for durable notebook environments.")
             _durable_notebook_execution(
                 session=session,
                 path=file,
@@ -311,7 +386,7 @@ def exec_command(
             provenance = {"kind": "stdin"}
         _durable_source_execution(
             session=session,
-            source=source,
+            source=prelude + source,
             provenance=provenance,
             timeout=timeout,
             output_image=output_image,
@@ -319,7 +394,7 @@ def exec_command(
         return
 
     name = state.resolve_session(session)
-    s = state.store.get(name)
+    s = state.get_session(name)
     if not s:
         typer.echo(f"[colab] Session '{name}' not found.")
         raise typer.Exit(1)
@@ -370,7 +445,8 @@ def exec_command(
     try:
         # Ensure we are in /content which is the standard Colab working directory
         runtime.execute_code(
-            "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"
+            "import os, warnings; warnings.filterwarnings('ignore', message='To exit: use'); "
+            "os.makedirs('/content', exist_ok=True); os.chdir('/content')"
         )
     except Exception as e:
         if is_terminal_error(e):
@@ -411,8 +487,8 @@ def exec_command(
             state.store.add(s)
 
             outputs = runtime.execute_code(
-                code,
-                output_hook=lambda o: display_output(o, output_image),
+                prelude + code,
+                output_hook=_make_script_output_hook(output_image),
                 timeout=timeout,
             )
             if "cell" in block:
@@ -427,6 +503,9 @@ def exec_command(
                     "cell_id": block.get("id"),
                 },
             )
+            exit_code = _exit_code_from_outputs(outputs)
+            if exit_code:
+                raise typer.Exit(exit_code)
     finally:
         s.running = None
         state.store.add(s)
@@ -464,7 +543,7 @@ def repl(
         return
 
     name = state.resolve_session(session)
-    s = state.store.get(name)
+    s = state.get_session(name, ignore_missing_session=True)
     if not s:
         typer.echo(f"[colab] Session '{name}' not found.")
         raise typer.Exit(1)
@@ -562,7 +641,7 @@ def console(
     from colab_cli.common import state
 
     name = state.resolve_session(session)
-    s = state.store.get(name)
+    s = state.get_session(name, ignore_missing_session=True)
     if not s:
         typer.echo(f"[colab] Session '{name}' not found.")
         raise typer.Exit(1)

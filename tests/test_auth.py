@@ -238,3 +238,24 @@ def test_token_cache_rejects_unsafe_path_during_atomic_save(mock_deps):
         pytest.raises(RuntimeError, match="unsafe OAuth token cache path"),
     ):
         _get_google_auth_credentials("dummy_config.json")
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_keyring_opt_in_keeps_profile_files_separate(mock_deps, monkeypatch, mocker, named):
+    monkeypatch.setenv("BETTER_COLAB_KEYRING", "1")
+    mocker.patch("colab_cli.auth._load_client_config")
+    load_file = mocker.patch("colab_cli.auth._load_cached_credentials")
+    read = mocker.patch("colab_cli.auth._get_token_from_keyring", return_value="{}")
+    write = mocker.patch("colab_cli.auth._save_token_to_keyring")
+    unlink = mocker.patch("pathlib.Path.unlink")
+    _get_google_auth_credentials("dummy", interactive=False, token_path="profile" if named else None)
+    unlink.assert_not_called()
+    if named:
+        load_file.assert_called_once_with("profile")
+        read.assert_not_called()
+        write.assert_not_called()
+    else:
+        read.assert_called_once_with()
+        write.assert_called_once()
+        load_file.assert_not_called()
+        mock_deps["atomic_write"].assert_not_called()

@@ -13,9 +13,18 @@
 # limitations under the License.
 
 import contextlib
+import os
+import keyring
+import keyring.backends.null
 
 import pytest
 from unittest.mock import MagicMock
+
+
+def pytest_configure():
+    """Permanently disable the host OS keyring for the pytest process."""
+    os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    keyring.set_keyring(keyring.backends.null.Keyring())
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +33,13 @@ def mock_common_state(mocker):
     mock_state = mocker.patch("colab_cli.common.state")
 
     # Setup standard mocks for properties
+    from colab_cli.auth import AuthProvider
+
+    mock_state.auth_provider = AuthProvider.OAUTH2
+    mock_state.config_path = None
+    mock_state.account_name = None
     mock_state.store = MagicMock()
+    mock_state.get_session.side_effect = lambda name, **kwargs: mock_state.store.get(name)
     mock_state.client = MagicMock()
     mock_state.history = MagicMock()
     # Direct command-function tests exercise the optional compatibility
@@ -33,6 +48,8 @@ def mock_common_state(mocker):
     mock_state.durable_wrappers = False
     # CLI unit tests must not append to the user's real ~/.config log file.
     mocker.patch("colab_cli.cli.setup_logging")
+
+    mocker.patch("webbrowser.open", return_value=False)
 
     # Default behavior for sync_sessions
     mock_state.sync_sessions.return_value = ({}, [])

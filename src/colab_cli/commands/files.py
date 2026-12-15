@@ -93,7 +93,7 @@ def _file_session(state, requested, json_output):
         if json_output
         else state.resolve_session(requested)
     )
-    return name, state.store.get(name)
+    return name, state.get_session(name, ignore_missing_session=True)
 
 
 def ls(
@@ -626,8 +626,9 @@ def edit(
     if getattr(state, "durable_wrappers", False):
         from better_colab.durable_commands import _client_from_cli_state
 
-        with tempfile.NamedTemporaryFile(suffix=ext) as tf:
+        with tempfile.NamedTemporaryFile(suffix=ext, delete_on_close=False) as tf:
             local_path = tf.name
+            tf.close()
             try:
                 with (
                     _client_from_cli_state() as client,
@@ -662,8 +663,9 @@ def edit(
 
     contents = ContentsClient(s)
     try:
-        with tempfile.NamedTemporaryFile(suffix=ext) as tf:
+        with tempfile.NamedTemporaryFile(suffix=ext, delete_on_close=False) as tf:
             local_path = tf.name
+            tf.close()
 
             try:
                 contents.download(remote_path, local_path)

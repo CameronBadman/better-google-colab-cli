@@ -13,6 +13,12 @@
 # limitations under the License.
 
 import enum
+import sys
+import threading
+import keyring
+from keyring.backends import chainer
+from keyring.backends.null import Keyring as _NullKeyring
+from keyring.errors import NoKeyringError, PasswordDeleteError
 import json
 import logging
 from importlib import resources
@@ -60,6 +66,170 @@ PUBLIC_SCOPES = [
 ]
 
 
+KEYRING_SERVICE_NAME = "better-google-colab-cli"
+KEYRING_USERNAME = "oauth_token"
+KEYRING_TIMEOUT_SECONDS = 30.0
+
+def _run_with_timeout(
+    func,
+    *args,
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+):
+    """Run a blocking callable in a daemon thread and raise TimeoutError if it hangs."""
+    result = None
+    error: BaseException | None = None
+
+    def target() -> None:
+        nonlocal result, error
+        try:
+            result = func(*args)
+        except BaseException as exc:
+            error = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        if cancel_event is not None:
+            cancel_event.set()
+        # Python's threading.Thread has no API to terminate a thread blocked in
+        # an OS/D-Bus call; daemon=True ensures it won't block interpreter exit
+        # and is reaped by the OS when the CLI process finishes.
+        op_name = getattr(func, "__name__", None) or repr(func)
+        raise TimeoutError(f"Operation '{op_name}' timed out after {timeout:.1f}s")
+    if error is not None:
+        raise error
+    return result
+
+
+def _check_linux_keyring_locked(
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Warn if the active Linux SecretService keyring collection is locked."""
+    if sys.platform != "linux":
+        return
+    try:
+        from contextlib import closing
+        from keyring.backends import SecretService, chainer
+        import secretstorage
+
+        kr = keyring.get_keyring()
+        if isinstance(kr, chainer.ChainerBackend):
+            primary = kr.backends[0] if kr.backends else None
+        else:
+            primary = kr
+        if not isinstance(primary, SecretService.Keyring):
+            return
+
+        with closing(secretstorage.dbus_init()) as bus:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            collection_path = getattr(primary, "preferred_collection", None)
+            collection = (
+                secretstorage.Collection(bus, collection_path)
+                if collection_path
+                else secretstorage.Collection(bus)
+            )
+            if collection.is_locked():
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                label = collection.get_label() or collection.collection_path
+                msg = (
+                    f"Keyring '{label}' is locked; waiting on unlock prompt for "
+                    f"{KEYRING_TIMEOUT_SECONDS:g}s (use --auth=adc if keyring can't be unlocked)."
+                )
+                logger.warning(msg)
+                typer.echo(f"Warning: {msg}", err=True)
+    except Exception as e:
+        logger.debug(f"Could not check Linux keyring lock status: {e}")
+
+
+def _get_token_from_keyring() -> str | None:
+    cancelled = threading.Event()
+
+    def get_password() -> str | None:
+        _check_linux_keyring_locked(cancelled)
+        if cancelled.is_set():
+            return None
+        return keyring.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
+
+    return _run_with_timeout(
+        get_password, timeout=KEYRING_TIMEOUT_SECONDS, cancel_event=cancelled
+    )
+
+
+def _save_token_to_keyring(token_json: str) -> None:
+    cancelled = threading.Event()
+
+    def set_password() -> None:
+        _check_linux_keyring_locked(cancelled)
+        if cancelled.is_set():
+            return
+        keyring.set_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME, token_json)
+
+    _run_with_timeout(
+        set_password, timeout=KEYRING_TIMEOUT_SECONDS, cancel_event=cancelled
+    )
+
+
+def _is_not_found_delete_error(backend, exc: PasswordDeleteError) -> bool:
+    cause = exc.__cause__
+    if cause is not None:
+        if type(cause).__name__ == "NotFound":
+            return True
+        if type(cause).__module__.startswith("keyring.backends.macOS"):
+            return False
+    return backend.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME) is None
+
+
+def _delete_token_from_keyring() -> bool:
+    cancelled = threading.Event()
+
+    def delete_password() -> bool:
+        _check_linux_keyring_locked(cancelled)
+        if cancelled.is_set():
+            return False
+        kr = keyring.get_keyring()
+        backends = list(kr.backends) if isinstance(kr, chainer.ChainerBackend) else [kr]
+        removed = False
+        errors: list[Exception] = []
+        no_keyring_warned = False
+        for backend in backends:
+            if cancelled.is_set():
+                return removed
+            if isinstance(backend, _NullKeyring):
+                continue
+            try:
+                backend.delete_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
+                removed = True
+            except NotImplementedError:
+                continue
+            except NoKeyringError:
+                if not no_keyring_warned:
+                    typer.echo(
+                        "[colab] Warning: No OS keyring available; could not "
+                        "check or clear keyring credentials.",
+                        err=True,
+                    )
+                    no_keyring_warned = True
+            except PasswordDeleteError as exc:
+                try:
+                    if not _is_not_found_delete_error(backend, exc):
+                        errors.append(exc)
+                except Exception as check_exc:
+                    errors.append(check_exc)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        return removed
+
+    return _run_with_timeout(
+        delete_password, timeout=KEYRING_TIMEOUT_SECONDS, cancel_event=cancelled
+    )
+
+
 TOKEN_CONFIG_PATH = os.path.expanduser("~/.config/colab-cli/token.json")
 
 # Remote copy-paste OAuth flow.
@@ -99,7 +269,9 @@ def _run_remote_flow(client_config: dict) -> Credentials:
     typer.echo("After approving, Google will display an authorization code.", err=True)
     code = input("Enter the authorization code: ").strip()
 
-    flow.fetch_token(code=code)
+    flow.oauth2session.scope = None
+    granted = flow.fetch_token(code=code)
+    flow.oauth2session.scope = granted.get("scope")
     return flow.credentials
 
 
@@ -141,7 +313,7 @@ def _load_cached_credentials(token_path_override: str | None = None) -> Credenti
         try:
             ensure_private_file(effective_path, create=False)
             return Credentials.from_authorized_user_file(
-                effective_path, PUBLIC_SCOPES
+                effective_path
             )
         except PrivatePathError as error:
             raise RuntimeError(
@@ -187,7 +359,13 @@ def _get_google_auth_credentials(
     client_config = _load_client_config(config_path)
     lock = _prepare_token_storage(token_path)
     with lock.write_lock():
-        creds = _refresh_credentials(_load_cached_credentials(token_path))
+        use_keyring = token_path is None and os.getenv("BETTER_COLAB_KEYRING") == "1"
+        if use_keyring:
+            cached = _get_token_from_keyring()
+            creds = Credentials.from_authorized_user_info(json.loads(cached)) if cached else None
+        else:
+            creds = _load_cached_credentials(token_path)
+        creds = _refresh_credentials(creds)
 
         if not creds:
             if not interactive:
@@ -195,9 +373,24 @@ def _get_google_auth_credentials(
                     "CLI authorization required in a foreground terminal"
                 )
             creds = _run_remote_flow(client_config)
-        _save_credentials(creds, token_path)
+        if use_keyring:
+            _save_token_to_keyring(creds.to_json())
+        else:
+            _save_credentials(creds, token_path)
 
     return creds
+
+
+def clear_oauth_token(token_path: str | None = None) -> bool:
+    with _prepare_token_storage(token_path).write_lock():
+        if token_path is None and os.getenv("BETTER_COLAB_KEYRING") == "1":
+            return _delete_token_from_keyring()
+        path = Path(token_path or TOKEN_CONFIG_PATH)
+        if not path.exists():
+            return False
+        ensure_private_file(path, create=False)
+        path.unlink()
+        return True
 
 
 def _get_adc_credentials() -> BaseCredentials:
@@ -229,13 +422,19 @@ def _get_adc_credentials() -> BaseCredentials:
     # single `colab` invocation under ADC, which is pure noise. Filter it,
     # but keep the scope as tight as possible: only this exact message,
     # only during this one call.
-    with warnings.catch_warnings():
+    from google.auth import _cloud_sdk
+    from unittest.mock import patch
+
+    with warnings.catch_warnings(), patch.object(_cloud_sdk, "get_project_id", return_value="colab-cli"):
         warnings.filterwarnings(
             "ignore",
             message=r"Your application has authenticated using end user credentials.*",
             category=UserWarning,
         )
-        raw_creds, _ = google.auth.default(scopes=list(PUBLIC_SCOPES))
+        try:
+            raw_creds, _ = google.auth.default(scopes=list(PUBLIC_SCOPES))
+        except google.auth.exceptions.DefaultCredentialsError:
+            raw_creds = None
     creds: BaseCredentials | None = raw_creds
 
     if creds is not None and not creds.valid:

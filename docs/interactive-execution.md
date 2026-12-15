@@ -1,7 +1,7 @@
 ---
 title: Execution and interactive commands
 version: 0.1.0
-last_updated: 2026-07-18
+last_updated: 2026-12-15
 ---
 
 # Execution and interactive commands (`repl`, `exec`, `console`)
@@ -49,7 +49,11 @@ path, except that notebook output copying is likewise explicit through
     - If file path is local: Read content, send as code.
     - If file path is remote: Execute `!python <path>`.
 - **Multi-Modal Output**: Handle `display_data` messages (e.g., `image/png`, `text/html`). For the CLI, we'll save images to temporary files and print their paths, or if the terminal supports it (e.g., iTerm2), inline them.
-- **Timeout Configuration**: Exposes a `--timeout` flag (default 30s) to allow long-running silent tasks (like model compilation or data downloading) to execute without being prematurely killed.
+- Direct `colab exec` and `colab run` measure kernel inactivity. Output resets
+  the idle timer. For `colab exec`, the default is 30 seconds and zero disables
+  the idle limit. Durable execution keeps its overall deadline.
+- Repeat `--env KEY=VALUE` to set non-sensitive kernel variables. Values can
+  persist in shell history and execution records.
 
 ### 3. Console (`colab console`)
 - **Implementation**: Connects directly to the backend terminal endpoint (`/colab/tty`) via WebSockets using `websocket-client`.

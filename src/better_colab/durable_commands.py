@@ -30,6 +30,9 @@ def _client_from_cli_state() -> BetterColabClient:
         "auth_provider": provider,
         "oauth_config_path": state.client_oauth_config,
     }
+    public_api = getattr(state, "use_public_api", None)
+    if isinstance(public_api, bool):
+        kwargs["use_public_api"] = public_api
     if token_path is not None:
         kwargs["token_path"] = token_path
     return BetterColabClient(**kwargs)  # type: ignore[arg-type]

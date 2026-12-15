@@ -628,3 +628,14 @@ def test_install_flag_propagates_pip_failure(
 
     result = runner.invoke(app, ["update", "--install"])
     assert result.exit_code == 2
+
+
+def test_stable_update_excludes_yanked_and_preview_versions():
+    payload = {"releases": {
+        "1.0": [{"yanked": False}],
+        "1.1": [{"yanked": True}],
+        "1.2rc1": [{}],
+        "1.3": [],
+    }}
+    assert auto_update._parse_version(payload) == "1.0"
+    assert auto_update._parse_version({"info": {"version": "2.0", "yanked": True}}) is None

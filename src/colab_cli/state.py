@@ -18,7 +18,7 @@ from datetime import datetime
 from io import StringIO
 
 import filelock
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from colab_cli.private_files import (
     PrivatePathError,
@@ -44,10 +44,24 @@ class SessionState(BaseModel):
     session_id: str | None = None
     last_execution: tuple[str, str | None, str] | None = None
     running: str | None = None
+    machine_shape: str = "STANDARD"
+    token_expires_at: datetime | None = None
     keep_alive_pid: int | None = None
 
 
+class UpdateNotice(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    affects: str
+    message: str
+
+
 class Settings(BaseModel):
+    notices_url: str | None = None
+    update_notices: list[UpdateNotice] = Field(default_factory=list)
+    public_api_supported: bool | None = None
+    tunnel_api_supported: bool | None = None
+    use_public_api: bool = False
     update_url: str = "https://pypi.org/pypi/better-google-colab-cli/json"
     last_check: datetime | None = None
     enable_update_check: bool = True
@@ -144,7 +158,7 @@ class StateStore(_LockedFileStore):
             raise self._invalid("session", error) from error
 
     def _save_raw(self, sessions: dict[str, SessionState]):
-        content = json.dumps({k: v.model_dump() for k, v in sessions.items()}, indent=2)
+        content = json.dumps({k: v.model_dump(mode="json") for k, v in sessions.items()}, indent=2)
         self._write_text(content)
 
     def add(self, state: SessionState):

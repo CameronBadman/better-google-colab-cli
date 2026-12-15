@@ -291,9 +291,9 @@ def test_resolve_assign_shape():
     assert resolve_assign_shape(Variant.DEFAULT, Accelerator.NONE, False) is Shape.STANDARD
     assert resolve_assign_shape(Variant.DEFAULT, Accelerator.NONE, True) is Shape.HIGHMEM
     assert resolve_assign_shape(Variant.GPU, Accelerator.T4, True) is Shape.HIGHMEM
-    assert resolve_assign_shape(Variant.GPU, Accelerator.G4, True) is Shape.HIGHMEM
+    assert resolve_assign_shape(Variant.GPU, Accelerator.G4, True) is Shape.STANDARD
     assert resolve_assign_shape(Variant.GPU, Accelerator.H100, False) is Shape.STANDARD
-    assert resolve_assign_shape(Variant.TPU, Accelerator.V5E1, True) is Shape.HIGHMEM
+    assert resolve_assign_shape(Variant.TPU, Accelerator.V5E1, True) is Shape.STANDARD
     assert resolve_assign_shape(None, None, True) is Shape.HIGHMEM
     with pytest.raises(ValueError):
         resolve_assign_shape(Variant.DEFAULT, Accelerator.T4, True)
@@ -340,8 +340,8 @@ def test_client_assign_passes_shape_param_only_for_highmem():
 
     get_url = session.request.call_args_list[0].args[1]
     post_url = session.request.call_args_list[1].args[1]
-    assert "shape=1" in get_url
-    assert "shape=1" in post_url
+    assert "shape=hm" in get_url
+    assert "shape=hm" in post_url
 
     # Standard shape omits the shape query parameter
     session.reset_mock()
@@ -387,7 +387,7 @@ def test_cli_run_high_mem_passes_shape(mock_common_state, mocker, tmp_path):
     result = runner.invoke(app, ["run", "--gpu", "L4", "--high-mem", str(script)])
     assert result.exit_code == 0, result.output
     _, kwargs = mock_common_state.client.assign.call_args
-    assert kwargs["shape"] is Shape.HIGHMEM
+    assert kwargs["shape"] is Shape.STANDARD
     assert kwargs["accelerator"] is Accelerator.L4
 
 

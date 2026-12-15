@@ -238,8 +238,7 @@ def test_colab_ssh_oneshot_invokes_ssh_and_returns_exact_exit_code(
     mock_common_state.store.get.return_value = sess
     mocker.patch("colab_cli.commands.ssh.shutil.which", return_value="/usr/bin/ssh")
     mock_run = mocker.patch(
-        "colab_cli.commands.ssh.subprocess.run",
-        return_value=subprocess.CompletedProcess(args=["ssh"], returncode=7),
+        "colab_cli.commands.ssh.subprocess.call", return_value=7,
     )
 
     result = runner.invoke(
@@ -273,14 +272,14 @@ def test_colab_ssh_interactive_omits_remote_command(
     mock_common_state.store.get.return_value = sess
     mocker.patch("colab_cli.commands.ssh.shutil.which", return_value="/usr/bin/ssh")
     mock_run = mocker.patch(
-        "colab_cli.commands.ssh.subprocess.run",
-        return_value=subprocess.CompletedProcess(args=["ssh"], returncode=0),
+        "colab_cli.commands.ssh.subprocess.call", return_value=0,
     )
 
     result = runner.invoke(colab_app, ["ssh", "-s", "s1", "-i", str(key_pub)])
     assert result.exit_code == 0, result.output
     cmd = mock_run.call_args.args[0]
-    assert cmd[-1] == "root@colab"
+    assert cmd[-2] == "root@colab-runtime"
+    assert "exec ${SHELL" in cmd[-1]
 
 
 def test_colab_ssh_proxy_mode_calls_run_ssh_proxy(mock_common_state, mocker, tmp_path):
@@ -293,7 +292,8 @@ def test_colab_ssh_proxy_mode_calls_run_ssh_proxy(mock_common_state, mocker, tmp
         endpoint="m-s-1",
     )
     mock_common_state.store.get.return_value = sess
-    mock_proxy = mocker.patch("colab_cli.commands.ssh.run_ssh_proxy", return_value=0)
+    mock_common_state.resolve_session.return_value = "s1"
+    mock_proxy = mocker.patch("colab_cli.commands.ssh._run_proxy_bridge", return_value=0)
 
     result = runner.invoke(
         colab_app, ["ssh", "--proxy-mode", "-s", "s1", "-i", str(key_pub)]
@@ -301,8 +301,7 @@ def test_colab_ssh_proxy_mode_calls_run_ssh_proxy(mock_common_state, mocker, tmp
     assert result.exit_code == 0
     assert result.output == ""
     mock_proxy.assert_called_once()
-    assert mock_proxy.call_args.args[0] == "https://8080-m-s-1.prod.colab.dev"
-    assert mock_proxy.call_args.args[1] == "CANARY-proxy-tok"
+    assert mock_proxy.call_args.args[0] == sess
 
 
 # ---------------------------------------------------------------------------
