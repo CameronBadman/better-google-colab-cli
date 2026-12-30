@@ -1,21 +1,20 @@
 ---
 name: better-colab
-description: Operate durable Colab sessions for remote execution, detached jobs, guarded notebooks, artifacts, and cleanup.
+description: Operate durable Colab sessions, jobs, notebooks and artifacts.
 ---
 
 # Better Colab
 
-`better-colab` writes one JSON object to stdout; progress/logs go to stderr. Read `ok`, then `result` or error fields.
+Read stdout JSON `ok`, then `result` or error. Logs use stderr.
 
 ## Discover, accounts, usage
 
 ```sh
 better-colab doctor --format json
 better-colab capabilities --format json
-better-colab capabilities execution.start --format json
 ```
 
-Inspect balance with `usage [--all]`; manage profiles with `account` and global `-a NAME`.
+Balance: `usage [--all]`. Profiles: `account`, global `-a NAME`.
 
 ## Allocate explicitly
 
@@ -23,7 +22,7 @@ Inspect balance with `usage [--all]`; manage profiles with `account` and global 
 better-colab session ensure NAME --format json
 ```
 
-Only `session ensure` allocates (`--gpu`/`--tpu`, `--high-mem`, `--min-vram`, `--free-only`/`--max-tier`/`--min-balance`, `--dry-run`, `--max-duration`/`--idle-timeout`; see `capabilities`). Controller timers keep alive and refresh tokens; never poll keep-alive. Use `session status`/`probe`, `session watchdog`, and `session intents` if `ambiguous`.
+“Get an A100” means `--gpu A100 --until-acquired` on one stable name until verified, cancelled, blocked or an authorized limit. Cite any deadline (`--acquire-timeout` seconds) or attempt cap. Never change hardware, accounts or spend without authorization. Preserve cost guards and watchdogs (see `capabilities session.ensure`). For a one-off attempt omit persistence. Availability checks never allocate. `--dry-run` cannot prove capacity. Never poll keep-alive. On uncertainty inspect `session intents` and remote sessions. Never retry until resolved. Hand off the original goal, elapsed time and remaining limits. A batch ending is not completion.
 
 ## Execute safely
 
@@ -32,14 +31,14 @@ better-colab execution start --session NAME --file PATH \
   --idempotency-key KEY --format json
 ```
 
-Reuse keys only for identical input (changes yield `IDEMPOTENCY_CONFLICT`). Use `--secret NAME` (`0600` file, scrubbed) or `--dry-run`. For shell/ports use `ssh run|forward`. For long work, add `--detach`, save `result.execution_id`, then:
+Reuse keys only for identical input. Use `--secret NAME` (`0600` file, scrubbed) or `--dry-run`. For shell/ports use `ssh run|forward`. For long work, add `--detach`, save `result.execution_id`, then:
 
 ```sh
 better-colab execution wait EXECUTION_ID --timeout 60 \
   --max-bytes 65536 --format json
 ```
 
-exit 124 (`wait_timed_out:true`) only observes; repeat without cancelling. `finished` succeeds; `error`, `interrupted`, `timed_out`, and `unknown` do not. Never replay `unknown`. Tracebacks:
+Wait exit 124 only observes. Repeat the wait. Only `finished` succeeds. Never replay `unknown`. Tracebacks:
 
 ```sh
 better-colab execution status EXECUTION_ID --include traceback --format json
@@ -70,7 +69,7 @@ better-colab notebook ids assign NOTEBOOK \
   --expected-notebook-sha256 NOTEBOOK_HASH --format json
 ```
 
-Run and edit with guards:
+Guard edits and runs:
 
 ```sh
 better-colab execution start --session NAME --notebook NOTEBOOK \
@@ -101,4 +100,4 @@ better-colab session stop NAME --format json
 better-colab session list --format json
 ```
 
-Confirm absence; `execution prune` is dry-run without `--confirm`. Follow `suggested_action` on retryable errors.
+Confirm absence; `execution prune` is dry-run without `--confirm`. Treat `suggested_action` as advice only.

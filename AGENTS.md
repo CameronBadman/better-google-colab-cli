@@ -17,6 +17,7 @@
 - **History**: `HistoryLogger` records structured events in `~/.config/colab-cli/history/*.jsonl`.
 
 ## Core Mandates
+- **Preserve acquisition intent**: “Get an A100” means sustained, paced acquisition of that GPU within existing authority. Use one stable session and `--until-acquired`. A one-off check grants no allocation authority. Cite the source of any attempt cap or deadline in handoffs. Never copy a previous batch size into a new limit, switch hardware or accounts, increase spend or replay uncertain allocations without resolution.
 - **Minimalism**: Favor standard library where possible (e.g., `urllib`) while utilizing `Typer` for CLI ergonomics.
 - **Piping**: Always consider piped input (`stdin`) vs. interactive TTY.
 - **Agent-First Efficiency**: Treat agent latency, serialized response bytes, context/input tokens, and command round trips as first-class product budgets. A generic AI system with only shell access and one compact skill MUST be able to operate the complete workflow; never require MCP, Codex-specific behavior, or hidden skill-side logic. Prefer single-call common workflows, batching where it removes round trips, compact versioned JSON, stable error codes and exit statuses, bounded cursor-based output, and explicit opt-in expansion of verbose fields. Benchmark cold and warm controller paths and assert response-size limits for machine-facing behavior.

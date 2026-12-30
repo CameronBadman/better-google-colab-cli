@@ -1,7 +1,7 @@
 ---
 title: Portable Better Colab skill
 version: 0.1.0
-last_updated: 2026-08-28
+last_updated: 2026-12-30
 ---
 
 # Portable Better Colab skill
@@ -24,7 +24,8 @@ The skill is constrained by a 4,096-byte hard budget and remains well below
 the planned approximate 1,500-token budget. It teaches only:
 
 - passive `doctor` and scoped `capabilities` discovery;
-- explicit `session ensure`, readiness checks, and final cleanup;
+- explicit `session ensure`, persistent single-GPU acquisition versus one-off
+  attempts and read-only checks, authorized limits, and final cleanup;
 - durable starts with stable idempotency keys;
 - detached waits, exit 124, terminal failure, and unknown-state handling;
 - bounded wait/output pages with exact cursor field paths;
