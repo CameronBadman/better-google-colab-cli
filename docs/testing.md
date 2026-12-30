@@ -1,10 +1,16 @@
 ---
 title: Testing and verification
 version: 0.1.0
-last_updated: 2026-12-08
+last_updated: 2026-12-30
 ---
 
 # Testing and verification
+
+Persistent acquisition tests simulate repeated 503s, 429 cooldowns, deadline
+and balance exhaustion, cancellation, duplicate prevention and kernel GPU
+verification. The offline CLI test uses a real local controller with a fake
+Colab service and device. Live verification requires separate authorization
+to allocate and release a GPU.
 
 Every behaviour begins with a failing deterministic test. Unit and conformance
 tests live under `tests/` and run without network access or credentials. Live

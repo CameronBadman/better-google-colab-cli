@@ -1,7 +1,7 @@
 ---
 title: Session management
 version: 0.1.0
-last_updated: 2026-12-08
+last_updated: 2026-12-30
 ---
 
 # Session management (`new`, `status`, `stop`, `sessions`)
@@ -78,6 +78,39 @@ When `ensure_session` captures an error from `control.assign`:
 - The detached controller configures redacted stderr logging (written to
   `controller.log`, defaulting to `DEBUG` for `better_colab` and `colab_cli` and
   controllable via `BETTER_COLAB_LOG_LEVEL`).
+
+## Persistent GPU acquisition
+
+For an authorized request to get one A100, use
+`better-colab session ensure training --gpu A100 --until-acquired --format json`.
+Keep the profile and name stable. Omit persistence for one attempt. A check
+for availability alone does not authorize allocation. A dry run previews
+cost and configuration and cannot prove live capacity.
+
+The foreground client owns the wait. Each attempt uses the same notebook
+UUID and the controller's per-session lock, with a fresh durable intent
+generation. The controller disables nested assignment retries and checks
+the deadline after remote reconciliation. Older controllers reject the new
+`session.acquire_attempt` RPC. Upgrade the controller before using this mode.
+No controller lock is held during backoff.
+
+- Only reconciled, retryable capacity, transient allocation and rate-limit
+  failures continue. Capacity backoff starts at 5 seconds and doubles to 60.
+  Rate limits start at 120 seconds and double to 600. Positive jitter adds
+  up to 25%. A valid Retry-After delay or HTTP date sets a minimum wait.
+- A single GPU is required. Fallback lists and explicit retry counts conflict
+  with this mode. Recheck cost guards before retries. A balance floor cannot
+  cap total spend. Keep any authorized VM watchdogs in force.
+- Optional `--acquire-timeout SECONDS` limits the start of attempts. Exit 124
+  means another attempt will not fit. An in-flight request may finish after
+  the deadline or Ctrl-C. Inspect the same session, allocation intents and
+  remote assignments before resuming. Never replay an uncertain allocation.
+- Success requires a kernel command confirming the requested GPU via
+  `nvidia-smi`. Verification failure, including an unmet VRAM requirement,
+  leaves the session tracked for inspection because it may predate this
+  request. It may still incur charges. Avoid starting a replacement.
+- A cancelled or exited client performs no further retries. Preserve the
+  remaining budget, deadline and provider cooldown in any handoff.
 
 ## Runtime proxy token tracking & refresh
 

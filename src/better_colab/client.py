@@ -555,7 +555,9 @@ class BetterColabClient:
         gpu: str | None = None,
         tpu: str | None = None,
         gpu_fallback: list[str] | None = None,
-        retries: int = 0,
+        until_acquired: bool = False,
+        acquire_timeout: float | None = None,
+        retries: int | None = None,
         backoff: float = 5.0,
         high_mem: bool = False,
         free_only: bool = False,
@@ -573,13 +575,46 @@ class BetterColabClient:
             validate_cost_guard_policy,
         )
         from better_colab.gpu_allocator import (
+            GPU_NAME_PROBE,
             AllocationPolicy,
+            acquire_gpu,
             allocate_with_policy,
             build_vram_probe_source,
+            check_acquire_deadline,
             parse_gpu_candidates,
             parse_vram_probe_mb,
+            verify_gpu_name,
         )
 
+        deadline = None
+        if acquire_timeout is not None:
+            if (
+                not until_acquired
+                or isinstance(acquire_timeout, bool)
+                or not isinstance(acquire_timeout, (int, float))
+                or not math.isfinite(acquire_timeout)
+                or acquire_timeout <= 0
+            ):
+                raise api_error(
+                    "INVALID_ACQUIRE_TIMEOUT",
+                    "acquire_timeout requires until_acquired and finite positive seconds",
+                    exit_code=ExitCode.USAGE,
+                    retryable=False,
+                    suggested_action="check_acquisition_options",
+                )
+            deadline = time.monotonic() + acquire_timeout
+        if until_acquired and (
+            not gpu or "," in gpu or gpu_fallback is not None or retries is not None
+        ):
+            raise api_error(
+                "INVALID_ACQUISITION",
+                "until_acquired requires one GPU without fallback or finite retries",
+                exit_code=ExitCode.USAGE,
+                retryable=False,
+                suggested_action="choose_one_gpu",
+            )
+        if retries is None:
+            retries = 0
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise api_error(
                 "INVALID_RETRIES",
@@ -686,19 +721,24 @@ class BetterColabClient:
             or guard_policy.max_tier is not None
             or guard_policy.min_balance is not None
         )
-        if has_cost_guard:
+
+        def check_costs() -> None:
+            if not has_cost_guard:
+                return
+            usage_cache.clear()
             for hw_label in candidate_labels:
                 enforce_cost_guard(
                     guard_policy,
                     hardware=hw_label,
                     high_mem=high_mem,
-                    usage_fetcher=_cached_usage
-                    if guard_policy.min_balance is not None
-                    else None,
+                    usage_fetcher=_cached_usage if min_balance is not None else None,
                 )
 
+        check_costs()
         # Consent is foreground-only. Only its private cache is shared with the controller.
         self._control_client()
+
+        acquisition_id = str(uuid.uuid4()) if until_acquired else None
 
         def _rpc_ensure(candidate_gpu: str | None) -> SessionSummary:
             rpc_kwargs: dict[str, Any] = {
@@ -710,11 +750,31 @@ class BetterColabClient:
                 rpc_kwargs["allowed_hardware"] = allowed_hardware
             if high_mem:
                 rpc_kwargs["high_mem"] = True
+            if until_acquired:
+                check_acquire_deadline(deadline)
+                return SessionSummary.model_validate(
+                    self._rpc(
+                        "session.acquire_attempt",
+                        **rpc_kwargs,
+                        acquisition_id=acquisition_id,
+                        acquire_deadline=deadline,
+                    )
+                )
             return SessionSummary.model_validate(
                 self._rpc("session.ensure", **rpc_kwargs)
             )
 
-        if len(candidates) == 1 and retries == 0 and min_vram_gb is None:
+        if until_acquired:
+            policy = AllocationPolicy(
+                backoff_seconds=float(backoff),
+                refusal_backoff_seconds=float(refusal_backoff),
+                min_vram_gb=min_vram_gb,
+            )
+
+            summary = acquire_gpu(
+                candidate_labels[0], policy, _rpc_ensure, deadline, check_costs
+            )
+        elif len(candidates) == 1 and retries == 0 and min_vram_gb is None:
             summary = _rpc_ensure(candidates[0])
         else:
             alloc_policy = AllocationPolicy(
@@ -750,6 +810,39 @@ class BetterColabClient:
                 max_duration_seconds=max_duration_seconds,
                 idle_timeout_seconds=idle_timeout_seconds,
             )
+        if until_acquired:
+            try:
+                gpu_name = self._run_internal_session_snippet(name, GPU_NAME_PROBE)
+                observed = (
+                    parse_vram_probe_mb(
+                        self._run_internal_session_snippet(
+                            name, build_vram_probe_source()
+                        )
+                    )
+                    if min_vram_gb is not None
+                    else None
+                )
+            except BetterColabError as error:
+                raise api_error(
+                    "GPU_VERIFICATION_FAILED",
+                    "Kernel probe failed. The tracked session may still be billable.",
+                    exit_code=ExitCode.CONFLICT,
+                    retryable=False,
+                    suggested_action="inspect_or_stop_tracked_session",
+                    details={"session": name, "cause": error.error.code},
+                ) from error
+            verify_gpu_name(candidate_labels[0], gpu_name)
+            if min_vram_gb is not None and (
+                observed is None or observed < min_vram_gb * 1024
+            ):
+                raise api_error(
+                    "VRAM_INSUFFICIENT",
+                    "Cannot verify required VRAM. The tracked session may still be billable.",
+                    exit_code=ExitCode.CONFLICT,
+                    retryable=False,
+                    suggested_action="inspect_or_stop_tracked_session",
+                    details={"session": name},
+                )
         return summary
 
     def list_allocation_intents(

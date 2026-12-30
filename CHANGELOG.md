@@ -12,6 +12,12 @@ and is retained for attribution.
 
 ## [Unreleased]
 
+### Added
+
+- `session ensure --gpu A100 --until-acquired` retries one GPU with paced
+  backoff, provider cooldowns, fresh balance checks and kernel verification.
+  Use `--acquire-timeout` for an authorized acquisition deadline.
+
 ### Upstream integration (2026-12-15)
 
 - Integrated Google Colab CLI through `c8e05b6` with Better Colab's durable

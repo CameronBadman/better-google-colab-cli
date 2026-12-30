@@ -411,13 +411,19 @@ class ControllerServer:
                     retryable=False,
                     suggested_action="wait_for_controller_exit",
                 )
-            if method == "session.ensure":
+            if method in {"session.ensure", "session.acquire_attempt"}:
+                # A distinct method makes older controllers reject persistent requests.
+                acquiring = method == "session.acquire_attempt"
                 return manager.ensure_session(
                     name,
                     gpu=params.get("gpu"),
                     tpu=params.get("tpu"),
                     allowed_hardware=params.get("allowed_hardware"),
                     high_mem=bool(params.get("high_mem", False)),
+                    acquisition_id=params["acquisition_id"] if acquiring else None,
+                    acquire_deadline=params.get("acquire_deadline")
+                    if acquiring
+                    else None,
                 ).to_wire()
             if method == "session.list":
                 return manager.list_sessions().to_wire()
@@ -625,6 +631,7 @@ class ControllerServer:
             )
         if method in {
             "session.ensure",
+            "session.acquire_attempt",
             "session.list",
             "session.stop",
             "session.intents.list",

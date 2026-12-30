@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import random
+import re
 import time
 from collections.abc import Callable, Sequence
 from enum import StrEnum
@@ -355,6 +357,73 @@ def parse_vram_probe_mb(stdout: str) -> int | None:
         if val > 0:
             values.append(val)
     return max(values) if values else None
+
+
+def check_acquire_deadline(deadline: float | None, *, delay: float = 0) -> None:
+    if deadline is not None and time.monotonic() + delay >= deadline:
+        raise api_error(
+            "ACQUISITION_TIMEOUT",
+            "No further allocation attempt fits within the acquisition deadline",
+            exit_code=ExitCode.WAIT_TIMEOUT,
+            retryable=False,
+            suggested_action="report_acquisition_limit",
+        )
+
+
+def acquire_gpu(
+    gpu: str,
+    policy: AllocationPolicy,
+    attempt: Callable[[str], SessionSummary],
+    deadline: float | None,
+    check_costs: Callable[[], None],
+) -> SessionSummary:
+    """Retry only reconciled refusals. Keep constant space even on long waits."""
+    capacity = min(policy.backoff_seconds, 60.0)
+    refusal = policy.refusal_backoff_seconds
+    while True:
+        check_acquire_deadline(deadline)
+        try:
+            return attempt(gpu)
+        except BetterColabError as error:
+            failure = error.error
+            if not failure.retryable:
+                raise
+            if failure.code == "ALLOCATION_RATE_LIMITED":
+                delay = refusal
+                refusal = min(2 * refusal, policy.refusal_backoff_max_seconds)
+            elif failure.code in {
+                "GPU_CAPACITY_UNAVAILABLE",
+                "ALLOCATION_RETRYABLE_FAILED",
+            }:
+                delay = capacity
+                capacity = min(2 * capacity, 60.0)
+            else:
+                # A transport timeout at the RPC layer is not a confirmed refusal.
+                raise
+            provider_delay = (failure.details or {}).get("retry_after_seconds", 0)
+            delay = max(provider_delay, delay + random.uniform(0, delay / 4))  # noqa: S311
+            check_acquire_deadline(deadline, delay=delay)
+        time.sleep(delay)
+        check_acquire_deadline(deadline)
+        check_costs()
+
+
+GPU_NAME_PROBE = """print(__import__('subprocess').check_output(
+    ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+    text=True, timeout=10).strip())"""
+
+
+def verify_gpu_name(gpu: str, stdout: str) -> None:
+    # Check the actual device, since the stored hardware is the requested label.
+    model = r"RTX PRO 6000 Blackwell" if gpu == "G4" else re.escape(gpu)
+    if not re.search(rf"\b{model}\b", stdout, re.IGNORECASE):
+        raise api_error(
+            "GPU_VERIFICATION_FAILED",
+            f"Session allocated but kernel could not confirm {gpu}. It may still be billable.",
+            exit_code=ExitCode.CONFLICT,
+            retryable=False,
+            suggested_action="inspect_or_stop_tracked_session",
+        )
 
 
 def allocate_with_policy(

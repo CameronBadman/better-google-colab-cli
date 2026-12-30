@@ -803,3 +803,266 @@ def test_ensure_session_redacts_sensitive_reason_phrase(mocker, client):
     assert wire["details"]["status_code"] == 503
     assert "reason" not in wire["details"]
     assert canary not in json.dumps(wire)
+
+
+def _capacity(code="GPU_CAPACITY_UNAVAILABLE", **details):
+    return api_error(
+        code,
+        "Busy",
+        exit_code=ExitCode.UNAVAILABLE,
+        retryable=True,
+        suggested_action="retry",
+        details=details,
+    )
+
+
+@pytest.fixture
+def acquisition(mocker):
+    from better_colab import BetterColabClient
+
+    pub = BetterColabClient()
+    mocker.patch.object(pub, "_control_client")
+    rpc = mocker.patch.object(pub, "_rpc")
+    probe = mocker.patch.object(
+        pub, "_run_internal_session_snippet", return_value="NVIDIA A100-SXM4-40GB\n"
+    )
+    sleep = mocker.patch("better_colab.client.time.sleep")
+    return pub, rpc, probe, sleep
+
+
+def test_acquire_past_two_batches_with_provider_cooldown(acquisition):
+    pub, rpc, probe, sleep = acquisition
+    rpc.side_effect = [
+        *[_capacity() for _ in range(6)],
+        _capacity("ALLOCATION_RATE_LIMITED", retry_after_seconds=901),
+        _capacity("ALLOCATION_RATE_LIMITED"),
+        {"name": "train", "hardware": "A100", "variant": "GPU", "endpoint": "e"},
+    ]
+    assert pub.ensure_session("train", gpu="A100", until_acquired=True).endpoint == "e"
+    assert rpc.call_count == 9
+    assert len({c.kwargs["acquisition_id"] for c in rpc.call_args_list}) == 1
+    assert all(
+        c.kwargs["gpu"] == "A100" and c.kwargs["name"] == "train"
+        for c in rpc.call_args_list
+    )
+    delays = [c.args[0] for c in sleep.call_args_list]
+    assert len(delays) == 8
+    for delay, base in zip(delays, (5, 10, 20, 40, 60, 60, 901, 240), strict=True):
+        assert base <= delay <= base * 1.25
+    probe.assert_called_once()
+    assert "--query-gpu=name" in probe.call_args.args[1]
+
+
+def test_acquire_rechecks_balance_before_retry(acquisition, mocker):
+    pub, rpc, probe, sleep = acquisition
+    mocker.patch.object(
+        pub, "get_usage", side_effect=[{"current_balance": 10}, {"current_balance": 2}]
+    )
+    rpc.side_effect = [_capacity(), AssertionError("retried beyond budget")]
+    with pytest.raises(BetterColabError) as err:
+        pub.ensure_session("train", gpu="A100", until_acquired=True, min_balance=5)
+    assert err.value.error.code == "BALANCE_BELOW_FLOOR"
+    rpc.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "code", ["ALLOCATION_UNCERTAIN", "CONTROLLER_TIMEOUT", "ENTITLEMENT_REJECTED"]
+)
+def test_acquire_does_not_replay_unconfirmed_failures(acquisition, code):
+    pub, rpc, probe, sleep = acquisition
+    rpc.side_effect = [_capacity(code, status_code=503), AssertionError("replay")]
+    with pytest.raises(BetterColabError) as err:
+        pub.ensure_session("train", gpu="A100", until_acquired=True)
+    assert err.value.error.code == code
+    sleep.assert_not_called()
+
+
+def test_acquire_cancellation_and_deadline(acquisition):
+    pub, rpc, probe, sleep = acquisition
+    rpc.side_effect = [_capacity(), _capacity(retry_after_seconds=600)]
+    sleep.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        pub.ensure_session("train", gpu="A100", until_acquired=True)
+    rpc.assert_called_once()
+    sleep.reset_mock(side_effect=True)
+    with pytest.raises(BetterColabError) as err:
+        pub.ensure_session("train", gpu="A100", until_acquired=True, acquire_timeout=30)
+    assert err.value.exit_code == ExitCode.WAIT_TIMEOUT
+    assert rpc.call_count == 2
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("output", ["", "NVIDIA A1000", "Tesla T4"])
+def test_acquire_verifies_kernel_gpu_without_reallocating(acquisition, output):
+    pub, rpc, probe, sleep = acquisition
+    rpc.return_value = {
+        "name": "train",
+        "hardware": "A100",
+        "variant": "GPU",
+        "endpoint": "e",
+    }
+    probe.return_value = output
+    with pytest.raises(BetterColabError) as err:
+        pub.ensure_session("train", gpu="A100", until_acquired=True)
+    assert err.value.error.code == "GPU_VERIFICATION_FAILED"
+    rpc.assert_called_once()
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"gpu": "A100,L4"},
+        {"gpu": "A100", "gpu_fallback": ["L4"]},
+        {"gpu": "A100", "retries": 3},
+        {"gpu": "A100", "acquire_timeout": 0},
+    ],
+)
+def test_acquire_rejects_ambiguous_policy_before_rpc(acquisition, kwargs):
+    pub, rpc, probe, sleep = acquisition
+    with pytest.raises(BetterColabError) as err:
+        pub.ensure_session("train", until_acquired=True, **kwargs)
+    assert err.value.exit_code == ExitCode.USAGE
+    rpc.assert_not_called()
+
+
+def test_acquire_cli_and_dry_run(acquisition, mocker):
+    pub, rpc, probe, sleep = acquisition
+    mocker.patch.object(pub, "_passive_session_record", return_value=None)
+    mocker.patch.object(pub, "get_usage", return_value={"current_balance": 42})
+    mocker.patch(
+        "better_colab.session_commands._client_from_cli_state"
+    ).return_value.__enter__.return_value = pub
+    res = runner.invoke(
+        app,
+        [
+            "session",
+            "ensure",
+            "train",
+            "--gpu",
+            "A100",
+            "--until-acquired",
+            "--acquire-timeout",
+            "90",
+            "--dry-run",
+            "--format=json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["ok"]
+    rpc.assert_not_called()
+    probe.assert_not_called()
+
+
+def test_persistent_attempt_reuses_notebook_and_parses_retry_after(client, mocker):
+    import uuid
+
+    control = mocker.patch.object(client, "_control_client").return_value
+    client._allocation_settle_seconds = 0
+    control.list_assignments.return_value = []
+    failure = _request_error(429)
+    failure.response.headers = {"Retry-After": "940", "X-Test": "secret-canary"}
+    control.assign.side_effect = [failure, _assignment()]
+    key = str(uuid.uuid4())
+    with pytest.raises(BetterColabError) as err:
+        client.ensure_session("train", gpu="A100", acquisition_id=key)
+    assert err.value.error.details["retry_after_seconds"] == 940
+    assert "secret-canary" not in str(err.value.error.details)
+    client.ensure_session("train", gpu="A100", acquisition_id=key)
+    assert [c.args[0] for c in control.assign.call_args_list] == [uuid.UUID(key)] * 2
+    assert all(c.kwargs["retry"] is False for c in control.assign.call_args_list)
+
+
+def test_acquire_long_backoff_is_bounded(acquisition):
+    pub, rpc, probe, sleep = acquisition
+    rpc.side_effect = [_capacity()] * 1100 + [
+        {"name": "train", "hardware": "A100", "variant": "GPU", "endpoint": "e"}
+    ]
+    pub.ensure_session("train", gpu="A100", until_acquired=True)
+    assert 60 <= sleep.call_args.args[0] <= 75
+
+
+def test_retry_after_date_and_invalid_header():
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta
+    from better_colab.session_manager import _allocation_error_details
+
+    error = _request_error(503)
+    later = datetime.now(UTC) + timedelta(seconds=900)
+    error.response.headers = {"Retry-After": format_datetime(later, usegmt=True)}
+    assert (
+        898
+        <= _allocation_error_details(error, elapsed_s=1)["retry_after_seconds"]
+        <= 900
+    )
+    error.response.headers = {"Retry-After": "secret-canary"}
+    details = _allocation_error_details(error, elapsed_s=1)
+    assert "retry_after_seconds" not in details and "secret-canary" not in str(details)
+
+
+def test_acquire_cli_does_not_override_explicit_zero_retries(acquisition, mocker):
+    pub, rpc, probe, sleep = acquisition
+    mocker.patch(
+        "better_colab.session_commands._client_from_cli_state"
+    ).return_value.__enter__.return_value = pub
+    result = runner.invoke(
+        app,
+        [
+            "session",
+            "ensure",
+            "train",
+            "--gpu",
+            "A100",
+            "--until-acquired",
+            "--retries",
+            "0",
+            "--format=json",
+        ],
+    )
+    assert result.exit_code == ExitCode.USAGE
+    rpc.assert_not_called()
+
+
+def test_acquisition_deadline_prevents_controller_allocation(client, mocker):
+    import uuid
+
+    control = mocker.patch.object(client, "_control_client").return_value
+    with pytest.raises(BetterColabError) as exc:
+        client.ensure_session(
+            "train", gpu="A100", acquisition_id=str(uuid.uuid4()), acquire_deadline=0
+        )
+    assert exc.value.exit_code == ExitCode.WAIT_TIMEOUT
+    control.assign.assert_not_called()
+    assert client.store.allocation_intent("train") is None
+
+
+def test_acquire_failed_probe_reports_tracked_vm(acquisition):
+    pub, rpc, probe, sleep = acquisition
+    rpc.return_value = {
+        "name": "train",
+        "hardware": "A100",
+        "variant": "GPU",
+        "endpoint": "e",
+    }
+    probe.side_effect = _capacity("SESSION_HELPER_EXECUTION_FAILED")
+    with pytest.raises(BetterColabError) as exc:
+        pub.ensure_session("train", gpu="A100", until_acquired=True)
+    assert exc.value.error.retryable is False
+    assert exc.value.error.details["session"] == "train"
+    assert exc.value.error.details["cause"] == "SESSION_HELPER_EXECUTION_FAILED"
+    rpc.assert_called_once()
+
+
+def test_acquire_requires_pre_assignment_inventory(client, mocker):
+    import uuid
+
+    control = mocker.patch.object(client, "_control_client").return_value
+    control.list_assignments.side_effect = _request_error(401)
+    control.assign.return_value = _assignment()
+    with pytest.raises(BetterColabError) as exc:
+        client.ensure_session("train", gpu="A100", acquisition_id=str(uuid.uuid4()))
+    assert exc.value.error.retryable is False
+    assert exc.value.error.details["status_code"] == 401
+    control.assign.assert_not_called()
+    assert client.store.allocation_intent("train") is None

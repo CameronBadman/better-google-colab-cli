@@ -459,6 +459,13 @@ COMMANDS: tuple[CommandCapability, ...] = (
             _arg("max_tier", "string"),
             _arg("min_balance", "number"),
             _arg("min_vram", "number"),
+            _arg(
+                "until_acquired",
+                "boolean",
+                default=False,
+                conflicts_with=["retries", "gpu_fallback", "tpu"],
+            ),
+            _arg("acquire_timeout", "seconds"),
             _arg("retries", "integer", default=0),
             _arg("backoff", "seconds", default=5),
             _arg("refusal_backoff", "seconds", default=120),

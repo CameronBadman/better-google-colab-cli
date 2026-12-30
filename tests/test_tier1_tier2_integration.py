@@ -1453,3 +1453,56 @@ def test_capabilities_lists_all_tier1_and_tier2_commands(
     assert {"include_ignored", "ignore"}.issubset(commands_by_name["file upload"])
     assert "min_free_mb" in commands_by_name["file download"]
     assert "all" in commands_by_name["session list"]
+
+
+def test_acquire_cli_controller_retry_and_kernel_verification(isolated_cli_env, mocker):
+    from types import SimpleNamespace
+    from better_colab.session_manager import SessionManager
+
+    control = MagicMock()
+    control.list_assignments.return_value = []
+    control.assign.side_effect = [
+        ColabRequestError(
+            "busy",
+            request=None,
+            response=SimpleNamespace(status_code=503, headers={"Retry-After": "9"}),
+        ),
+        SimpleNamespace(
+            endpoint="test-endpoint",
+            runtime_proxy_info=SimpleNamespace(
+                url="https://runtime.example", token="fake"
+            ),
+        ),
+    ]
+    mocker.patch.object(BetterColabClient, "_control_client", return_value=control)
+    mocker.patch.object(SessionManager, "_control_client", return_value=control)
+    clock = mocker.patch("better_colab.gpu_allocator.time", wraps=__import__("time"))
+    clock.sleep.side_effect = lambda _: None
+    device = mocker.patch.object(
+        subprocess, "check_output", return_value="NVIDIA A100-SXM4-40GB\n"
+    )
+    transport = _RealExecTransport()
+    with _running_controller(isolated_cli_env, transport):
+        result = runner.invoke(
+            better_app,
+            [
+                "session",
+                "ensure",
+                "train",
+                "--gpu",
+                "A100",
+                "--until-acquired",
+                "--format=json",
+            ],
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert len(result.stdout.encode()) < 512
+        assert json.loads(result.stdout)["result"]["endpoint"] == "test-endpoint"
+        clock.sleep.assert_called_once_with(9)
+        first, second = control.assign.call_args_list
+        assert first.args[0] == second.args[0]
+        device.assert_called_with(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            timeout=10,
+        )

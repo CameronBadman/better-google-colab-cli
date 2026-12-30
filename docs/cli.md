@@ -1,7 +1,7 @@
 ---
 title: Command reference
 version: 0.1.0
-last_updated: 2026-12-08
+last_updated: 2026-12-30
 ---
 
 # `better-colab` command reference
@@ -104,6 +104,12 @@ priority lists (`--gpu H100,G4,A100`), `--tpu`, `--gpu-fallback`, `--high-mem`,
 `--retries`, `--backoff`, `--refusal-backoff`, `--min-vram`, cost guards
 (`--free-only`, `--max-tier`, fail-closed `--min-balance`), `--dry-run`, and
 VM-side watchdogs (`--max-duration`, `--idle-timeout`).
+
+For persistent foreground acquisition of one GPU, use `--until-acquired`
+with `--gpu A100` (or another single model). Omit `--retries` and fallback
+options. An authorized `--acquire-timeout SECONDS` limits new attempts.
+`--max-duration` limits VM runtime after assignment. See [sessions.md](sessions.md)
+for cancellation, verification and recovery.
 
 ### `session watchdog set|status|extend|cancel NAME`
 

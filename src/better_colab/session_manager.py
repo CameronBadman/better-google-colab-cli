@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, timedelta, UTC
+from email.utils import parsedate_to_datetime
 import logging
+import math
 import time
 import uuid
 from typing import Any
@@ -134,6 +136,18 @@ def _allocation_error_details(
         if status_code is not None:
             details["status_code"] = status_code
     response = getattr(error, "response", None)
+    retry_after = getattr(response, "headers", {}).get("Retry-After")
+    if isinstance(retry_after, str):
+        # Only a parsed delay may cross the controller boundary.
+        with contextlib.suppress(ValueError, OverflowError, TypeError):
+            value = retry_after.strip()
+            if value.isascii() and value.isdigit():
+                seconds = int(value)
+            else:
+                when = parsedate_to_datetime(value)
+                seconds = math.ceil((when - datetime.now(UTC)).total_seconds())
+            if seconds > 0:
+                details["retry_after_seconds"] = seconds
     reason = _clean_reason(getattr(response, "reason", None))
     if reason is not None:
         details["reason"] = reason
@@ -372,6 +386,8 @@ class SessionManager:
         tpu=None,
         allowed_hardware: list[str] | None = None,
         high_mem: bool = False,
+        acquisition_id: str | None = None,
+        acquire_deadline: float | None = None,
     ):
         if not isinstance(name, str) or not name:
             raise api_error(
@@ -425,11 +441,28 @@ class SessionManager:
         else:
             try:
                 before_endpoints = {str(a.endpoint) for a in control.list_assignments()}
-            except Exception:
+            except Exception as error:
+                if acquisition_id is not None:
+                    status = get_status_code(error)
+                    raise api_error(
+                        "ASSIGNMENT_INVENTORY_FAILED",
+                        "Cannot establish remote assignments before acquisition",
+                        exit_code=ExitCode.AUTH if status in (401, 403) else ExitCode.UNAVAILABLE,
+                        retryable=False,
+                        suggested_action="check_auth_and_list_remote_sessions",
+                        details={"status_code": status},
+                    ) from None
                 before_endpoints = None
 
         self.coordinator.ensure_session_available(self.profile, name)
-        intent = self.store.begin_allocation(name, variant.value, accelerator.value)
+        if acquisition_id is not None:
+            from better_colab.gpu_allocator import check_acquire_deadline
+
+            acquisition_id = str(uuid.UUID(acquisition_id))
+            check_acquire_deadline(acquire_deadline)
+        intent = self.store.begin_allocation(
+            name, variant.value, accelerator.value, notebook_uuid=acquisition_id
+        )
         generation = intent["generation"]
         started = time.monotonic()
         try:
@@ -443,6 +476,9 @@ class SessionManager:
                 assign_kwargs["shape"] = resolve_assign_shape(
                     variant, accelerator, True
                 )
+            if acquisition_id is not None:
+                # The foreground policy owns all retries, including transport failures.
+                assign_kwargs["retry"] = False
             assignment = control.assign(
                 uuid.UUID(intent["notebook_uuid"]),
                 **assign_kwargs,

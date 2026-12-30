@@ -734,3 +734,13 @@ def test_issue_request_auth_error_uses_cached_support_for_hint(tmp_path, mock_se
 
     assert "--public-api" in str(exc2.value)
     assert store.load().tunnel_api_supported is False
+
+
+def test_acquisition_disables_nested_environment_retries(client, mocker, monkeypatch):
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "3")
+    mocker.patch.object(client, "_get_assignment", return_value=pending_assignment())
+    post = mocker.patch.object(client, "_post_assignment", side_effect=requests.exceptions.ReadTimeout())
+    mocker.patch("time.sleep")
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        client.assign(uuid.uuid4(), retry=False)
+    post.assert_called_once()

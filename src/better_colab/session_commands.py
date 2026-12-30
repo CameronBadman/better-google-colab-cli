@@ -241,16 +241,30 @@ def ensure_command(
         float | None,
         typer.Option(
             "--min-vram",
-            help="Minimum required GPU VRAM in GB (releases and retries undersized GPUs)",
+            help="Minimum GPU VRAM in GiB. Persistent mode retains undersized sessions for inspection",
+        ),
+    ] = None,
+    until_acquired: Annotated[
+        bool,
+        typer.Option(
+            "--until-acquired",
+            help="Keep trying one exact GPU until verified or cancelled",
+        ),
+    ] = False,
+    acquire_timeout: Annotated[
+        float | None,
+        typer.Option(
+            "--acquire-timeout",
+            help="Seconds allowed to start attempts with --until-acquired",
         ),
     ] = None,
     retries: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--retries",
             help="Retry cycles on transient capacity/network rejections",
         ),
-    ] = 0,
+    ] = None,
     backoff: Annotated[
         float,
         typer.Option("--backoff", help="Initial retry backoff delay in seconds"),
@@ -306,7 +320,11 @@ def ensure_command(
                 kwargs["min_balance"] = min_balance
             if min_vram is not None:
                 kwargs["min_vram_gb"] = min_vram
-            if retries:
+            if until_acquired:
+                kwargs["until_acquired"] = True
+            if acquire_timeout is not None:
+                kwargs["acquire_timeout"] = acquire_timeout
+            if retries is not None:
                 kwargs["retries"] = retries
             if backoff != 5.0:
                 kwargs["backoff"] = backoff

@@ -513,6 +513,8 @@ class Client:
         variant: Variant | None = None,
         accelerator: Accelerator | None = None,
         shape: Shape | None = None,
+        *,
+        retry: bool = True,
     ) -> PostAssignmentResponse | Assignment:
         assignment = self._get_assignment(
             notebook_hash, variant, accelerator, shape=shape
@@ -520,7 +522,9 @@ class Client:
         if isinstance(assignment, Assignment):
             return assignment
 
-        retries = max(0, int(os.getenv("COLAB_CLI_ASSIGN_RETRIES", "0")))
+        retries = (
+            max(0, int(os.getenv("COLAB_CLI_ASSIGN_RETRIES", "0"))) if retry else 0
+        )
         backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10")))
         for attempt in range(retries + 1):
             try:

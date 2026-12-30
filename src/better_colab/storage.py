@@ -1182,7 +1182,7 @@ class DurableStore:
         return self._require_allocation_intent(name)
 
     def begin_allocation(
-        self, name: str, variant: str, hardware: str
+        self, name: str, variant: str, hardware: str, *, notebook_uuid: str | None = None
     ) -> dict[str, Any]:
         self.require_healthy()
         existing = self.allocation_intent(name)
@@ -1198,7 +1198,8 @@ class DurableStore:
                     "generation": existing["generation"],
                 },
             )
-        generation, notebook_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        generation = str(uuid.uuid4())
+        notebook_uuid = notebook_uuid or str(uuid.uuid4())
         with self.transaction() as connection:
             connection.execute(
                 """INSERT INTO allocation_intents VALUES (?, ?, ?, ?, ?, ?, NULL, 'allocating', ?, ?)
