@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import queue
 import threading
 import time
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, UTC
 from typing import Any, Protocol
 
-from better_colab.errors import ExitCode, api_error
+from better_colab.errors import BetterColabError, ExitCode, api_error
 from colab_cli.utils import get_status_code
 from better_colab.kernel_transport import (
     ExecutionProof,
@@ -101,6 +102,81 @@ def _is_auth_status_error(error: BaseException) -> bool:
             return True
         current = current.__cause__ or current.__context__
     return False
+
+
+_TERMINAL_RECOVERY_ERROR_CODES = frozenset(
+    {
+        "SESSION_NOT_FOUND",
+        "AUTHORIZATION_REQUIRED",
+        "SESSION_IDENTITY_CHANGED",
+    }
+)
+DEFAULT_RECOVERY_BASE_BACKOFF_SECONDS = 0.25
+DEFAULT_RECOVERY_MAX_BACKOFF_SECONDS = 30.0
+DEFAULT_RECOVERY_MAX_ATTEMPTS = 20
+DEFAULT_RECOVERY_MAX_SECONDS = 300.0
+
+
+def _validate_recovery_knobs(
+    *,
+    recovery_base_backoff_seconds: float,
+    recovery_max_backoff_seconds: float,
+    recovery_max_attempts: int,
+    recovery_max_seconds: float,
+) -> tuple[float, float, int, float]:
+    def _finite_positive(name: str, value: float) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{name} must be a finite positive number")
+        return float(value)
+
+    base = _finite_positive(
+        "recovery_base_backoff_seconds", recovery_base_backoff_seconds
+    )
+    max_backoff = _finite_positive(
+        "recovery_max_backoff_seconds", recovery_max_backoff_seconds
+    )
+    if max_backoff < base:
+        raise ValueError(
+            "recovery_max_backoff_seconds must be >= recovery_base_backoff_seconds"
+        )
+    if (
+        isinstance(recovery_max_attempts, bool)
+        or not isinstance(recovery_max_attempts, int)
+        or recovery_max_attempts < 1
+    ):
+        raise ValueError("recovery_max_attempts must be an integer >= 1")
+    max_seconds = _finite_positive("recovery_max_seconds", recovery_max_seconds)
+    return base, max_backoff, recovery_max_attempts, max_seconds
+
+
+def _terminal_recovery_error_evidence(error: BaseException) -> dict[str, Any] | None:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, BetterColabError) and (
+            current.error.code in _TERMINAL_RECOVERY_ERROR_CODES
+            or not current.error.retryable
+        ):
+            return {
+                "error_code": current.error.code,
+                "retryable": bool(current.error.retryable),
+                "error_type": type(current).__name__,
+            }
+        if isinstance(current, Exception):
+            status_code = get_status_code(current)
+            if status_code in (404, 410):
+                return {
+                    "status_code": int(status_code),
+                    "error_type": type(current).__name__,
+                }
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _normalize_output(event: KernelEvent) -> dict[str, Any] | None:
@@ -189,6 +265,10 @@ class _KernelWorker:
         store_factory: Callable[[ProfileSpec], DurableStore],
         refresh_session: Callable[[ProfileSpec, str, bool], StoredSession] | None = None,
         pop_secrets: Callable[[str], dict[str, str] | None] | None = None,
+        recovery_base_backoff_seconds: float = DEFAULT_RECOVERY_BASE_BACKOFF_SECONDS,
+        recovery_max_backoff_seconds: float = DEFAULT_RECOVERY_MAX_BACKOFF_SECONDS,
+        recovery_max_attempts: int = DEFAULT_RECOVERY_MAX_ATTEMPTS,
+        recovery_max_seconds: float = DEFAULT_RECOVERY_MAX_SECONDS,
     ):
         self.paths = paths
         self.profile = profile
@@ -200,6 +280,17 @@ class _KernelWorker:
         self._store = store_factory
         self.refresh_session = refresh_session
         self._pop_secrets = pop_secrets
+        (
+            self.recovery_base_backoff_seconds,
+            self.recovery_max_backoff_seconds,
+            self.recovery_max_attempts,
+            self.recovery_max_seconds,
+        ) = _validate_recovery_knobs(
+            recovery_base_backoff_seconds=recovery_base_backoff_seconds,
+            recovery_max_backoff_seconds=recovery_max_backoff_seconds,
+            recovery_max_attempts=recovery_max_attempts,
+            recovery_max_seconds=recovery_max_seconds,
+        )
         self.items: queue.Queue[_WorkItem | None] = queue.Queue()
         self.stop_event = threading.Event()
         self.transport: ExecutionTransport | None = None
@@ -412,7 +503,9 @@ class _KernelWorker:
                         active_session = self.refresh_session(
                             self.profile, active_session.name, False
                         )
-                    except Exception:
+                    except Exception as error:
+                        if _terminal_recovery_error_evidence(error) is not None:
+                            raise
                         if token_is_expired(active_session):
                             raise
             try:
@@ -426,21 +519,26 @@ class _KernelWorker:
                 else:
                     raise
             connection_id = str(uuid.uuid4())
+            try:
+                store.update_session_connection(
+                    active_session.name,
+                    kernel_id=transport.kernel_id,
+                    jupyter_session_id=transport.jupyter_session_id,
+                    expected_endpoint=active_session.endpoint,
+                    expected_generation=active_session.generation,
+                )
+                store.record_kernel_connection(
+                    active_session.name,
+                    kernel_id=transport.kernel_id,
+                    jupyter_session_id=transport.jupyter_session_id,
+                    connection_id=connection_id,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    transport.close()
+                raise
             self.transport = transport
             self.connection_id = connection_id
-            store.update_session_connection(
-                active_session.name,
-                kernel_id=transport.kernel_id,
-                jupyter_session_id=transport.jupyter_session_id,
-                expected_endpoint=active_session.endpoint,
-                expected_generation=active_session.generation,
-            )
-            store.record_kernel_connection(
-                active_session.name,
-                kernel_id=transport.kernel_id,
-                jupyter_session_id=transport.jupyter_session_id,
-                connection_id=connection_id,
-            )
         return self.transport
 
     def _drop_transport(self, store: DurableStore | None = None) -> None:
@@ -875,8 +973,64 @@ class _KernelWorker:
         )
         self.notify(self.profile, execution_id)
 
+    def _handle_recovery_error(
+        self,
+        store: DurableStore,
+        execution_id: str,
+        error: Exception,
+        *,
+        consecutive_failures: int,
+        recovery_started_at: float,
+    ) -> int | None:
+        terminal = _terminal_recovery_error_evidence(error)
+        if terminal is not None:
+            is_remote_gone = (
+                terminal.get("error_code") == "SESSION_NOT_FOUND"
+                or terminal.get("status_code") in (404, 410)
+            )
+            reason = (
+                "remote_session_gone_during_recovery"
+                if is_remote_gone
+                else "non_retryable_recovery_error"
+            )
+            self._recovery_unknown(
+                store,
+                execution_id,
+                reason=reason,
+                evidence=terminal,
+            )
+            return None
+        consecutive_failures += 1
+        elapsed = time.monotonic() - recovery_started_at
+        if (
+            consecutive_failures >= self.recovery_max_attempts
+            or elapsed >= self.recovery_max_seconds
+        ):
+            self._recovery_unknown(
+                store,
+                execution_id,
+                reason="recovery_retry_exhausted",
+                evidence={
+                    "attempts": consecutive_failures,
+                    "elapsed_seconds": round(elapsed, 3),
+                    "last_error_type": type(error).__name__,
+                    "last_status": get_status_code(error),
+                },
+            )
+            return None
+        backoff = min(
+            self.recovery_base_backoff_seconds
+            * (2 ** min(consecutive_failures - 1, 7)),
+            self.recovery_max_backoff_seconds,
+        )
+        if self.stop_event.wait(backoff):
+            return None
+        return consecutive_failures
+
     def _recover_one(self, execution_id: str) -> None:
         """Reconnect to the same kernel without ever replaying the request."""
+        consecutive_failures = 0
+        recovery_started_at = time.monotonic()
         with self._store(self.profile) as store:
             while not self.stop_event.is_set():
                 record = store.get_execution(execution_id)
@@ -903,9 +1057,19 @@ class _KernelWorker:
 
                 try:
                     transport = self._ensure_transport(store, session)
-                except Exception:
-                    if self.stop_event.wait(0.1):
+                except Exception as error:
+                    if self.transport is not None:
+                        self._drop_transport(store)
+                    next_failures = self._handle_recovery_error(
+                        store,
+                        execution_id,
+                        error,
+                        consecutive_failures=consecutive_failures,
+                        recovery_started_at=recovery_started_at,
+                    )
+                    if next_failures is None:
                         return
+                    consecutive_failures = next_failures
                     continue
                 if (
                     record.kernel_id_snapshot is None
@@ -938,10 +1102,18 @@ class _KernelWorker:
                     proof = self._restored_proof(record)
                     store.increment_reconnect_count(execution_id)
                     transport.send(prepared)
-                except Exception:
+                except Exception as error:
                     self._drop_transport(store)
-                    if self.stop_event.wait(0.1):
+                    next_failures = self._handle_recovery_error(
+                        store,
+                        execution_id,
+                        error,
+                        consecutive_failures=consecutive_failures,
+                        recovery_started_at=recovery_started_at,
+                    )
+                    if next_failures is None:
                         return
+                    consecutive_failures = next_failures
                     continue
 
                 interrupt_sent = False
@@ -976,10 +1148,21 @@ class _KernelWorker:
                         event = transport.next_event(timeout=0.05)
                     except TimeoutError:
                         continue
-                    except Exception:
+                    except Exception as error:
                         self._drop_transport(store)
                         self.notify(self.profile, execution_id)
+                        next_failures = self._handle_recovery_error(
+                            store,
+                            execution_id,
+                            error,
+                            consecutive_failures=consecutive_failures,
+                            recovery_started_at=recovery_started_at,
+                        )
+                        if next_failures is None:
+                            return
+                        consecutive_failures = next_failures
                         break
+                    consecutive_failures = 0
 
                     observation = proof.observe(event)
                     if observation.matched:
@@ -1225,6 +1408,10 @@ class ExecutionCoordinator:
         notify_batch: NotifyCallback | None = None,
         store_factory: Callable[[ProfileSpec], DurableStore] | None = None,
         refresh_session: Callable[[ProfileSpec, str, bool], StoredSession] | None = None,
+        recovery_base_backoff_seconds: float = DEFAULT_RECOVERY_BASE_BACKOFF_SECONDS,
+        recovery_max_backoff_seconds: float = DEFAULT_RECOVERY_MAX_BACKOFF_SECONDS,
+        recovery_max_attempts: int = DEFAULT_RECOVERY_MAX_ATTEMPTS,
+        recovery_max_seconds: float = DEFAULT_RECOVERY_MAX_SECONDS,
     ):
         self.paths = paths or StatePaths.discover()
         self._owned_store = None
@@ -1236,6 +1423,17 @@ class ExecutionCoordinator:
         self.notify = notify or (lambda _profile, _execution_id: None)
         self.notify_batch = notify_batch or (lambda _profile, _batch_id: None)
         self.refresh_session = refresh_session
+        (
+            self.recovery_base_backoff_seconds,
+            self.recovery_max_backoff_seconds,
+            self.recovery_max_attempts,
+            self.recovery_max_seconds,
+        ) = _validate_recovery_knobs(
+            recovery_base_backoff_seconds=recovery_base_backoff_seconds,
+            recovery_max_backoff_seconds=recovery_max_backoff_seconds,
+            recovery_max_attempts=recovery_max_attempts,
+            recovery_max_seconds=recovery_max_seconds,
+        )
         self._workers: dict[tuple[str, str], _KernelWorker] = {}
         self._condition = threading.Condition()
         self._pending = 0
@@ -1303,6 +1501,10 @@ class ExecutionCoordinator:
                     store_factory=self._store,
                     refresh_session=self.refresh_session,
                     pop_secrets=self._pop_execution_secrets,
+                    recovery_base_backoff_seconds=self.recovery_base_backoff_seconds,
+                    recovery_max_backoff_seconds=self.recovery_max_backoff_seconds,
+                    recovery_max_attempts=self.recovery_max_attempts,
+                    recovery_max_seconds=self.recovery_max_seconds,
                 )
                 self._workers[key] = worker
             return worker
