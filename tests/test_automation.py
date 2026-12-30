@@ -513,3 +513,30 @@ def test_cli_auth_uses_long_timeout(mock_state, mock_runtime_class, mock_session
 
     _, kwargs = mock_runtime.execute_code.call_args
     assert kwargs.get("timeout") is not None and kwargs["timeout"] >= 300
+
+
+@pytest.mark.parametrize("argv", [["install", "pkg"], ["drivemount"], ["auth"]])
+@pytest.mark.parametrize(
+    ("ename", "evalue", "expected_exit"),
+    [("ValueError", "failed", 1), ("SystemExit", "0", 0), ("SystemExit", "7", 7)],
+)
+def test_automation_kernel_exit_after_cleanup(
+    mocker, mock_common_state, mock_session, argv, ename, evalue, expected_exit
+):
+    mock_common_state.store.get.return_value = mock_session
+    mock_common_state.resolve_session.return_value = mock_session.name
+    mocker.patch("colab_cli.commands.automation.get_credentials")
+    runtime = mocker.patch("colab_cli.commands.automation.ColabRuntime").return_value
+    runtime.execute_code.return_value = [
+        {"output_type": "error", "ename": ename, "evalue": evalue, "traceback": []}
+    ]
+
+    result = runner.invoke(app, [*argv, "-s", mock_session.name])
+
+    assert result.exit_code == expected_exit, result.output
+    assert mock_session.running is None
+    runtime.stop.assert_called_once()
+    assert any(
+        call.args[1] == "automation_result"
+        for call in mock_common_state.history.log_event.call_args_list
+    )

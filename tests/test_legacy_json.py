@@ -267,3 +267,27 @@ def test_flat_upload_download_delegate_with_redacted_details_and_refresh(
     assert isinstance(err["details"]["elapsed_s"], float)
     assert canary_tok not in dl.stdout
     assert canary_url not in dl.stdout
+
+
+def test_compat_install_json_reports_kernel_failure(mocker, mock_common_state):
+    from colab_cli.state import SessionState
+
+    mock_common_state.store.get.return_value = SessionState(
+        name="training", token="fake", url="https://example.invalid", endpoint="ep"
+    )
+    runtime = mocker.patch("colab_cli.commands.automation.ColabRuntime").return_value
+    for name, value, code in [("ValueError", "CANARY-failure", 1), ("SystemExit", "7", 7)]:
+        runtime.execute_code.return_value = [
+            {"output_type": "error", "ename": name, "evalue": value, "traceback": []}
+        ]
+        result = runner.invoke(
+            compatibility_app,
+            ["install", "-s", "training", "pkg", "--format", "json"],
+        )
+        assert result.exit_code == ExitCode.EXECUTION_FAILED
+        payload = _payload(result)
+        assert payload["ok"] is False and "result" not in payload
+        assert payload["error"]["code"] == "INSTALL_FAILED"
+        assert payload["error"]["details"]["kernel_exit_code"] == code
+        assert payload["error"]["retryable"] is False
+        assert "CANARY-failure" not in result.output

@@ -1,7 +1,7 @@
 ---
 title: Fork identity and packaging
 version: 0.1.0
-last_updated: 2026-08-18
+last_updated: 2026-12-30
 ---
 
 # Fork identity and packaging
@@ -14,6 +14,9 @@ implementation package, but its only console script is `better-colab`.
 is `colab`. Its build metadata derives the same version from Git as the core
 wheel and declares an exact dependency on that version. This prevents a legacy
 entry point from silently targeting a different core implementation.
+
+The core wheel requires `requests[socks]` so both executables can use
+SOCKS proxies for requests made through Requests.
 
 The core wheel declares `jupyter-kernel-client==1.0.1`. This is intentionally
 exact because the controller and retained compatibility runtime use a tested

@@ -744,3 +744,9 @@ def test_acquisition_disables_nested_environment_retries(client, mocker, monkeyp
     with pytest.raises(requests.exceptions.ReadTimeout):
         client.assign(uuid.uuid4(), retry=False)
     post.assert_called_once()
+
+
+def test_requests_supports_socks5_proxy_adapter():
+    adapter = requests.adapters.HTTPAdapter()
+    manager = adapter.proxy_manager_for("socks5://127.0.0.1:1080")
+    assert manager is not None

@@ -1,7 +1,7 @@
 ---
 title: Automation and utility commands
 version: 0.1.0
-last_updated: 2026-12-08
+last_updated: 2026-12-30
 ---
 
 # Automation and utility commands (`auth`, `install`, `log`, `pay`, `version`, `update`, `whoami`)
@@ -217,13 +217,20 @@ project-specific gate.
     compatibility adapter from the probed durable record and retain the
     controller lease for the interactive operation.
 
+Classic `colab auth`, `colab drivemount` and `colab install` record kernel
+outputs, clear the running marker and stop the runtime client before
+returning a kernel error. Text commands exit 1 for ordinary exceptions
+and preserve numeric `SystemExit` codes, including zero.
+
 ### 2. Package Installation (`colab install`)
 
--   **Action**: Execute `pip` on the VM.
--   **Code**: `python import sys, subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "..."])`
--   **Requirements File**: Upload `requirements.txt` if provided with `-r` and
-    then run `pip install -r`.
+The compatibility command tries `uv pip install --system` on the VM and
+falls back to `python -m pip install` on a process or OS error. It uploads
+an optional requirements file supplied with `-r`. Package arguments and
+Drive mount paths are embedded as Python literals to preserve quotes.
+On a kernel failure, `colab install --format json` exits 1 and emits a
+single `INSTALL_FAILED` error with `details.kernel_exit_code`. It omits
+raw kernel output and the success payload.
 
 On the primary surface, `better-colab install` resolves an existing durable
 session and submits the installer as a normal controller execution. It never
@@ -260,7 +267,7 @@ JSON mode emits one schema-v1 result and maps a proven kernel error to
     the validated URL is emitted once and the coordinator waits on `/dev/tty`
     for one Enter after the browser shows its close-window page. That Continue
     authorizes a fresh final attempt; it is not treated as evidence of consent,
-    and only final `success: true` is accepted. There is no dry-run polling,
+    and only a final HTTP 200 with boolean `success: true` is accepted. There is no dry-run polling,
     XSRF-token reuse, multipart body, or VS Code impersonation. Duplicate IDs
     are de-duplicated, queue-drain races are serialized, and every accepted
     request receives exactly one correlated `colab_reply`, including sanitized

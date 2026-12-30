@@ -41,6 +41,7 @@ from colab_cli.state import SessionState
 from colab_cli.contents import ContentsClient
 from colab_cli.auth import get_credentials
 from colab_cli.client import Prod
+from colab_cli.commands.run import _exit_code_from_outputs
 from colab_cli.drive_auth import DriveAuthCoordinator, DriveAuthError
 from colab_cli.utils import render_display_data
 
@@ -236,6 +237,9 @@ def run_automation(
             save_session(s)
         finally:
             runtime.stop()
+    exit_code = _exit_code_from_outputs(outputs)
+    if exit_code:
+        raise typer.Exit(code=exit_code)
     return outputs
 
 
@@ -476,6 +480,17 @@ def install(
         typer.echo(f"[colab] Installing packages on {name} (preferring uv)...")
     try:
         run_automation(name, "install", code, emit_output=not json_output)
+    except typer.Exit as error:
+        if json_output:
+            emit_json_error(
+                "INSTALL_FAILED",
+                "Package installation failed in the kernel",
+                exit_code=ExitCode.EXECUTION_FAILED,
+                retryable=False,
+                suggested_action="inspect_execution_and_retry",
+                details={"kernel_exit_code": error.exit_code},
+            )
+        raise
     except Exception as error:
         if json_output:
             emit_json_error(

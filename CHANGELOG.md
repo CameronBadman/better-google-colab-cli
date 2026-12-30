@@ -12,6 +12,14 @@ and is retained for attribution.
 
 ## [Unreleased]
 
+### Upstream integration (2026-12-30)
+
+- Merged Google Colab CLI through `8ba63ff`. Both packages now support
+  SOCKS proxies through `requests[socks]`.
+- Propagate kernel failures from classic auth, Drive mounting and installation
+  after cleanup. A failed JSON install reports `INSTALL_FAILED` with the kernel
+  exit code. Final Drive propagation requires HTTP 200 and boolean success.
+
 ### Added
 
 - `session ensure --gpu A100 --until-acquired` retries one GPU with paced

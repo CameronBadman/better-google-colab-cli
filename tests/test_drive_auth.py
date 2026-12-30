@@ -509,3 +509,20 @@ def test_drive_worker_does_not_strand_request_arriving_as_queue_drains(
     assert not second_intercept.is_alive()
     first_client.stdin_channel.send.assert_called_once()
     second_client.stdin_channel.send.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("status", "success", "reason"),
+    [(202, True, "http_error"), (200, "true", "propagation_rejected")],
+)
+def test_final_propagation_requires_http_200_and_boolean_true(status, success, reason):
+    responses = _authorized_responses("dry-token", "final-token")
+    responses[-1] = _response({"success": success}, status=status)
+    coordinator, _credentials, history, emit = _coordinator(responses)
+    wsclient = MagicMock()
+    coordinator.intercept(_request(), wsclient)
+    with pytest.raises(DriveAuthError, match=reason):
+        coordinator.wait()
+    wsclient.stdin_channel.send.assert_called_once()
+    assert not any(call.args[1] == "drive_auth_success" for call in history.log_event.call_args_list)
+    assert not any("Credentials propagated" in str(call.args) for call in emit.call_args_list)

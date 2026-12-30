@@ -226,7 +226,7 @@ class DriveAuthCoordinator:
         status = int(response.status_code)
         raw = getattr(response, "content", None)
         body = raw if isinstance(raw, bytes) else (response.text or "").encode("utf-8")
-        if not 200 <= status < 300:
+        if not 200 <= status < 300 or (phase == "propagate" and status != 200):
             self._log_http(
                 phase=phase,
                 method=method,
